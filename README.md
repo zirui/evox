@@ -92,6 +92,24 @@ The judge must write:
 
 `score` is always higher-is-better. Only `status=ok` plus `eligible=true` can become best. Status is one of `ok`, `invalid`, `resource_wait`, or `error`; `resource_wait` does not consume the candidate budget. Every result also reports `profile.status` as `ok`, `skipped`, `resource_wait`, or `error`. The judge may internally run any cheap-to-expensive ladder, but Evox has no kernel-specific fixed tiers. After each successful profile, the dedicated read-only profiler agent converts the counters and traces into the next hypothesis.
 
+## ROCm Docker runtime
+
+All checked-in ROCm/GPU tasks run their judge through `run_docker.sh`. The default image is:
+
+```text
+zirui3/nemo-mlperf-rocm:v0.2-flydsl-v0.2.3
+```
+
+Override it with `EVOX_DOCKER_IMAGE`. The launcher exposes `/dev/kfd` and `/dev/dri`, preserves supplementary groups, and mounts the candidate run read-write while mounting Evox, auto-kernel, kernel-evals, and rocprof-skill read-only at their existing absolute paths. The image-owned FlyDSL install is preserved; set `EVOX_AITER_ROOT` only when a compatible host AITER checkout is intentionally required.
+
+A GPU task opts into the common launcher directly in its task contract:
+
+```toml
+judge = ["bash", "{task_dir}/../../run_docker.sh", "python3", "{task_dir}/judge.py"]
+```
+
+This keeps Docker out of the Python core and lets non-GPU tasks stay lightweight.
+
 ## Adapting workloads
 
 - **Kernels:** wrap the existing compile, reference-correctness, benchmark, and profiling harness in a judge. Keep compiler/reference files outside `writable`. `tasks/rmsnorm_bwd` is the first real case: it adopts auto-kernel's FlyDSL seed, all-case kernel-evals validation, fresh-input timing, rocprofv3 trace, PMC counters, and parsed profile summaries.

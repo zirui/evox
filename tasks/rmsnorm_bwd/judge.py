@@ -40,6 +40,7 @@ def main() -> int:
     args = parser.parse_args()
     output = Path(args.output)
     artifacts = output.parent / "rmsnorm_bwd"
+    artifacts.mkdir(parents=True, exist_ok=True)
     candidate = Path(args.candidate) / "tasks" / "rmsnorm_bwd" / "candidate.py"
 
     try:
@@ -78,7 +79,7 @@ def main() -> int:
         sys.executable, "-m", "autokernel.tools.validate_kernel_evals",
         "--task", "rmsnorm_bwd", "--candidate", str(candidate),
         "--candidate-symbol", "run", "--candidate-id", candidate.stem,
-        "--objective-device", "cuda", "--comparison-baseline", "primus.rmsnorm",
+        "--objective-device", "cuda", "--comparison-baseline", "torch",
         "--benchmark-integrity", "fresh_inputs_per_trial", "--out", str(validation_path),
     ]
     try:
@@ -127,18 +128,20 @@ def main() -> int:
     payload = artifacts / "profile_payload.json"
     counter_payload = artifacts / "profile_counter_payload.json"
     profile_command = [
-        sys.executable, "-m", "autokernel.tools.profile_kernel_evals",
-        "--task", "rmsnorm_bwd", "--candidate", str(candidate),
-        "--candidate-symbol", "run", "--objective-device", "cuda", "--out", str(payload),
+        sys.executable, str(Path(__file__).with_name("profile.py")),
+        "--candidate", str(candidate), "--out", str(payload),
     ]
+    profile_dir = artifacts / "profile"
+    (profile_dir / "reports" / "trace").mkdir(parents=True, exist_ok=True)
+    (profile_dir / "reports" / "counters").mkdir(parents=True, exist_ok=True)
     try:
         profile = run_rocprof_profile(
             command=profile_command,
             counter_command=[*profile_command[:-1], str(counter_payload)],
-            run_dir=artifacts / "profile",
+            run_dir=profile_dir,
             tag="rmsnorm_bwd",
             metadata={"task": "rmsnorm_bwd", "candidate": candidate.stem, "target": "gfx950"},
-            cwd=auto_kernel,
+            cwd=profile_dir,
             env=env,
             counters=COUNTERS,
             timeout_s=300,

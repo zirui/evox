@@ -91,8 +91,11 @@ def run_judge(task: Task, worktree: Path, trial_dir: Path) -> dict[str, Any]:
     output = trial_dir / "result.tmp.json"
     argv = expand_argv(task.judge, task) + ["--candidate", str(worktree), "--output", str(output)]
     try:
+        env = {**os.environ, "EVOX_RUN_ROOT": str(trial_dir.parents[1]),
+               "EVOX_SOURCE_ROOT": str(Path(__file__).resolve().parents[1])}
         completed = subprocess.run(
-            argv, cwd=worktree, capture_output=True, text=True, timeout=task.timeout, check=False
+            argv, cwd=worktree, env=env, capture_output=True, text=True,
+            timeout=task.timeout, check=False,
         )
         (trial_dir / "stdout.log").write_text(completed.stdout)
         (trial_dir / "stderr.log").write_text(completed.stderr)

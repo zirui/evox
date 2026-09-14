@@ -5,8 +5,10 @@ repo = "../.."
 base = "HEAD"
 budget = 20
 timeout = 1200
-writable = [
-  "tasks/rmsnorm_bwd/candidate.py",
-  "tasks/rmsnorm_bwd/kernel.flydsl",
+writable = ["tasks/rmsnorm_bwd/candidate.py"]
+judge = [
+  "bash",
+  "{task_dir}/../../run_docker.sh",
+  "python3",
+  "{task_dir}/judge.py",
 ]
-judge = ["python3", "{task_dir}/judge.py"]

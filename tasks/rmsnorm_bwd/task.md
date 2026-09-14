@@ -1,13 +1,13 @@
 # RMSNorm backward on MI355X
 
-Optimize `candidate.py` and `kernel.flydsl` for the `rmsnorm_bwd` workload from kernel-evals. The seed is the five-kernel FlyDSL implementation adopted from auto-kernel's `rmsnorm_bwd_9f71a26e21-333c34` campaign. Structural changes belong in `candidate.py`; `kernel.flydsl` is the small compile-time knob surface consumed by that implementation.
+Optimize `candidate.py` for the `rmsnorm_bwd` workload from kernel-evals. The task contract, correctness path, benchmark-integrity policy, and profiling workflow are adopted from auto-kernel's RMSNorm campaign. The initial candidate is a small correct PyTorch reference so the agent can generate and evolve a FlyDSL/MLIR or other ROCm implementation from measured evidence.
 
 ## Formal contract
 
 - Correctness and timing come from kernel-evals across all configured cases.
-- GPU performance is compared with `primus.rmsnorm`; CPU is correctness-only.
+- GPU performance is compared with the portable PyTorch baseline; CPU is correctness-only.
 - Timed GPU inputs are fresh and timed outputs are validated.
-- Every eligible trial requires parsed `rocprofv3` trace and PMC evidence.
+- Every eligible trial requires parsed `rocprofv3` trace and PMC evidence on `rocm_smoke`.
 - The score is kernel-evals objective-device geometric-mean speedup and is always higher-is-better.
 - Missing GPU, runtime dependencies, profiler, or benchmark roots are `resource_wait`, not negative optimization evidence.
 
