@@ -12,7 +12,7 @@ import {
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
-const ROLES = ["researcher", "reviewer", "worker"] as const;
+const ROLES = ["researcher", "profiler", "reviewer", "worker"] as const;
 const isReadOnlyGit = (command: string) => !/[\n;&|`$<>]/.test(command) &&
   ["git diff", "git status", "git log", "git show"].some(
     (prefix) => command === prefix || command.startsWith(prefix + " "),
@@ -53,7 +53,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "delegate",
     label: "Delegate",
-    description: "Run one Evox researcher, reviewer, or worker in an isolated in-process Pi session.",
+    description: "Run one Evox researcher, profiler, reviewer, or worker in an isolated in-process Pi session.",
     parameters: Type.Object({
       role: StringEnum(ROLES),
       task: Type.String({ description: "Complete assignment with relevant paths and evidence" }),

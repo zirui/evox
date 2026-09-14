@@ -1,0 +1,12 @@
+schema_version = 1
+name = "rmsnorm_bwd"
+goal = "Optimize RMSNorm backward on AMD MI355X while preserving kernel-evals correctness."
+repo = "../.."
+base = "HEAD"
+budget = 20
+timeout = 1200
+writable = [
+  "tasks/rmsnorm_bwd/candidate.py",
+  "tasks/rmsnorm_bwd/kernel.flydsl",
+]
+judge = ["python3", "{task_dir}/judge.py"]

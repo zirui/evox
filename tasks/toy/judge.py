@@ -19,9 +19,11 @@ try:
         "metrics": {"value": value},
         "checks": [{"name": "range", "passed": eligible}],
         "artifacts": [],
+        "profile": {"status": "skipped", "summary": "toy task has no profiler"},
         "summary": "valid integer" if eligible else "VALUE must be an integer in [0, 10]",
     }
 except (AttributeError, IndexError, KeyError, SyntaxError, TypeError, ValueError) as exc:
     result = {"status": "invalid", "eligible": False, "score": None, "metrics": {},
-              "checks": [], "artifacts": [], "summary": str(exc)}
+              "checks": [], "artifacts": [], "profile": {"status": "skipped"},
+              "summary": str(exc)}
 Path(args.output).write_text(json.dumps(result))

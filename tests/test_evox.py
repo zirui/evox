@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from evox.cli import _create_run, evaluate
+from evox.cli import _create_run, _task_path, evaluate
 from evox.judge import path_allowed, validate_result
 from evox.task import load_task
 
@@ -33,16 +33,20 @@ def make_task(tmp_path: Path, *, budget: int = 3):
         "p=argparse.ArgumentParser(); p.add_argument('--candidate'); p.add_argument('--output'); a=p.parse_args()\n"
         "ns={}; exec((Path(a.candidate)/'value.py').read_text(),ns); v=ns['VALUE']\n"
         "status='resource_wait' if v == 3 else 'ok'\n"
-        "r={'status':status,'eligible':status=='ok','score':float(v) if status=='ok' else None,'metrics':{'value':v},'checks':[],'artifacts':[],'summary':status}\n"
+        "r={'status':status,'eligible':status=='ok','score':float(v) if status=='ok' else None,'metrics':{'value':v},'checks':[],'artifacts':[],'profile':{'status':'skipped'},'summary':status}\n"
         "Path(a.output).write_text(json.dumps(r))\n"
     )
     (task_dir / "task.md").write_text("Increase value.\n")
     task_file = task_dir / "task.toml"
     task_file.write_text(
         f'schema_version = 1\nname = "test"\ngoal = "increase value"\nrepo = "{repo}"\n'
-        f'budget = {budget}\nwritable = ["value.py"]\njudge = ["python", "{{task_dir}}/judge.py"]\n'
+        f'budget = {budget}\nwritable = ["value.py", "generated.py"]\njudge = ["python", "{{task_dir}}/judge.py"]\n'
     )
     return load_task(task_file)
+
+
+def test_builtin_task_is_inferred_from_problem():
+    assert _task_path(None, "optimize rmsnorm_bwd on MI355X").parent.name == "rmsnorm_bwd"
 
 
 def test_task_validation(tmp_path):
@@ -53,9 +57,13 @@ def test_task_validation(tmp_path):
 
 
 def test_result_and_glob_validation():
-    assert validate_result({"status": "ok", "eligible": True, "score": 2.0})["score"] == 2.0
+    valid = {"status": "ok", "eligible": True, "score": 2.0,
+             "profile": {"status": "skipped"}}
+    assert validate_result(valid)["score"] == 2.0
     with pytest.raises(ValueError, match="finite"):
-        validate_result({"status": "ok", "eligible": True, "score": float("nan")})
+        validate_result({**valid, "score": float("nan")})
+    with pytest.raises(ValueError, match="profile"):
+        validate_result({"status": "ok", "eligible": True, "score": 1.0})
     assert path_allowed("src/a/b.py", ("src/**",))
     assert not path_allowed("tests/a.py", ("src/**",))
 
@@ -68,9 +76,11 @@ def test_baseline_evaluate_guard_and_resource_wait(tmp_path):
 
     worktree = Path(state["worktree"])
     (worktree / "value.py").write_text("VALUE = 2\n")
+    (worktree / "generated.py").write_text("# generated candidate file\n")
     first = evaluate(run_dir, "increase to two")
     assert first["score"] == 2.0
     assert first["best_trial"] == 1
+    assert "generated.py" in (run_dir / "trials/0001/diff.patch").read_text()
 
     (worktree / "value.py").write_text("VALUE = 3\n")
     waiting = evaluate(run_dir, "needs unavailable resource")

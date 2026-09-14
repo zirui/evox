@@ -38,7 +38,7 @@ def changed_paths(worktree: Path) -> list[str]:
     ).stdout.decode(errors="replace").split("\0")
     untracked = [path for path in untracked if path]
     if untracked:
-        raise ValueError(f"untracked candidate file is not supported: {untracked[0]}")
+        subprocess.run(["git", "add", "-N", "--", *untracked], cwd=worktree, check=True)
     result = subprocess.run(
         ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD", "--"],
         cwd=worktree, capture_output=True, check=True,
@@ -78,6 +78,11 @@ def validate_result(raw: Any) -> dict[str, Any]:
     raw.setdefault("summary", "")
     if not isinstance(raw["summary"], str):
         raise TypeError("summary must be a string")
+    profile = raw.get("profile")
+    if not isinstance(profile, dict) or profile.get("status") not in {
+        "ok", "skipped", "resource_wait", "error"
+    }:
+        raise ValueError("profile must contain status=ok|skipped|resource_wait|error")
     return raw
 
 
@@ -94,10 +99,12 @@ def run_judge(task: Task, worktree: Path, trial_dir: Path) -> dict[str, Any]:
         if completed.returncode != 0:
             result = {"status": "error", "eligible": False, "score": None,
                       "metrics": {}, "checks": [], "artifacts": [],
+                      "profile": {"status": "skipped"},
                       "summary": f"judge exited {completed.returncode}"}
         elif not output.exists():
             result = {"status": "error", "eligible": False, "score": None,
                       "metrics": {}, "checks": [], "artifacts": [],
+                      "profile": {"status": "skipped"},
                       "summary": "judge did not write output"}
         else:
             result = validate_result(json.loads(output.read_text()))
@@ -108,10 +115,12 @@ def run_judge(task: Task, worktree: Path, trial_dir: Path) -> dict[str, Any]:
         (trial_dir / "stderr.log").write_text(stderr)
         result = {"status": "resource_wait", "eligible": False, "score": None,
                   "metrics": {}, "checks": [], "artifacts": [],
+                  "profile": {"status": "resource_wait"},
                   "summary": f"judge timed out after {task.timeout}s"}
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         result = {"status": "error", "eligible": False, "score": None,
                   "metrics": {}, "checks": [], "artifacts": [],
+                  "profile": {"status": "error"},
                   "summary": f"invalid judge result: {exc}"}
     output.unlink(missing_ok=True)
     write_json(trial_dir / "result.json", result)

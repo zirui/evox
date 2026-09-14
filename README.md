@@ -2,7 +2,7 @@
 
 **A native multi-agent system for self-evolving ML optimization.**
 
-Evox gives a native coding-agent team one generic optimization loop while keeping measurement in a deterministic, task-owned judge. It is deliberately small: one task contract, one higher-is-better score, one candidate worktree, one formal evaluation command.
+Evox gives a native coding-agent team one generic, **profile/evaluation-driven** optimization loop while keeping measurement in a deterministic, task-owned judge. It is deliberately small: one task contract, one higher-is-better score, one candidate worktree, one formal evaluation command.
 
 ## Why
 
@@ -21,16 +21,22 @@ Domain policy does **not** belong in Evox. Kernel correctness, validation loss, 
 ```bash
 cd /shared_nfs/zirui/code/evox
 python3 -m pip install -e .
-git add . && git commit -m 'initial evox'  # runs require a clean git revision
-evox run tasks/toy/task.toml --dry-run
+evox "Maximize the toy value" --task toy --dry-run
 ```
 
-Without `--dry-run`, Evox creates an isolated git worktree, measures the baseline, and starts exactly one Pi primary session. That primary delegates in-process to the checked-in `researcher`, `worker`, and `reviewer`; Python does not launch one CLI per role.
+Without `--dry-run`, Evox creates an isolated git worktree, measures the baseline, and starts exactly one Pi primary session. That primary delegates in-process to the checked-in `researcher`, `profiler`, `worker`, and `reviewer`; Python does not launch one CLI per role.
+
+The normal interface is one problem description. Evox uses `./task.toml` when present, otherwise it matches a checked-in recipe name in the problem. Optional `--task` resolves ambiguity and selects a reusable formal evaluator—not an orchestration mode:
 
 ```bash
-evox run /path/to/task.toml --run-dir /path/outside/repo/run-001
-evox status /path/outside/repo/run-001
-evox eval --run /path/outside/repo/run-001 --hypothesis "fuse optimizer updates"
+# First real validation case: the problem text selects the rmsnorm_bwd recipe
+evox "在 MI355X 上优化 rmsnorm_bwd，目标至少提升 150%"
+
+# A repository may instead keep task.toml in its current directory
+evox "Improve training throughput without changing convergence"
+
+evox status /path/to/run
+evox eval --run /path/to/run --hypothesis "fuse optimizer updates"
 ```
 
 `eval` is normally called by the primary session. It rejects out-of-scope diffs, invokes the judge, validates its result, appends history, and updates the best trial.
@@ -56,7 +62,7 @@ writable = [
 judge = ["python3", "{task_dir}/judge.py"]
 ```
 
-Paths in `writable` are repository-relative globs. Candidate changes must be to already tracked files in the list. The source repository must be clean, and the run directory must be outside it. `primary_command` may optionally replace the default Pi argv; include `{prompt}` where the generated campaign prompt should appear. This is a process override, not a second backend API.
+Paths in `writable` are repository-relative globs and may cover edited or newly generated files. The source repository must be clean, and the run directory must be outside it. `primary_command` may optionally replace the default Pi argv; include `{prompt}` where the generated campaign prompt should appear. This is a process override, not a second backend API.
 
 Evox appends these arguments to `judge`:
 
@@ -74,15 +80,21 @@ The judge must write:
   "metrics": {"throughput": 4812, "validation_loss": 0.581},
   "checks": [{"name": "convergence", "passed": true}],
   "artifacts": ["logs/train.log"],
+  "profile": {
+    "status": "ok",
+    "metrics": {"occupancy_pressure": "high", "vgpr": 128},
+    "artifacts": ["profile/kernel_summary.json"],
+    "summary": "VGPR pressure limits occupancy."
+  },
   "summary": "Reached target loss."
 }
 ```
 
-`score` is always higher-is-better. Only `status=ok` plus `eligible=true` can become best. Status is one of `ok`, `invalid`, `resource_wait`, or `error`; `resource_wait` does not consume the candidate budget. The judge may internally run any cheap-to-expensive ladder, but Evox has no kernel-specific fixed tiers.
+`score` is always higher-is-better. Only `status=ok` plus `eligible=true` can become best. Status is one of `ok`, `invalid`, `resource_wait`, or `error`; `resource_wait` does not consume the candidate budget. Every result also reports `profile.status` as `ok`, `skipped`, `resource_wait`, or `error`. The judge may internally run any cheap-to-expensive ladder, but Evox has no kernel-specific fixed tiers. After each successful profile, the dedicated read-only profiler agent converts the counters and traces into the next hypothesis.
 
 ## Adapting workloads
 
-- **Kernels:** wrap the existing compile, reference-correctness, benchmark, and profiling harness in a judge. Keep compiler/reference files outside `writable`.
+- **Kernels:** wrap the existing compile, reference-correctness, benchmark, and profiling harness in a judge. Keep compiler/reference files outside `writable`. `tasks/rmsnorm_bwd` is the first real case: it adopts auto-kernel's FlyDSL seed, all-case kernel-evals validation, fresh-input timing, rocprofv3 trace, PMC counters, and parsed profile summaries.
 - **`e2e_train_step`:** keep the architecture block frozen; judge a short loss check before fixed-budget samples/sec or time-to-loss.
 - **`mini_gpt_autoresearch`:** keep data and token budget fixed; a natural score is `baseline_val_loss / candidate_val_loss`.
 - **MLPerf Flux:** let the judge call `examples/mlperf/flux1/run_with_docker_slurm.sh`, first with the one-step smoke settings and then the qualified profile. Eligibility must include validation loss `<= 0.586`; score can combine time-to-quality and cost.
@@ -103,6 +115,7 @@ Do not teach Evox about Docker, Slurm, GPUs, model types, or benchmark-specific 
   agent.stderr.log
   worktree/
   trials/0000/{result.json,stdout.log,stderr.log,diff.patch,candidate.sha256}
+  trials/0001/<task-owned profile artifacts>
 ```
 
 Trial `0000` is the measured baseline. Every later record is append-only. At campaign end the worktree is reset to the best recorded patch.

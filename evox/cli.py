@@ -80,6 +80,7 @@ def _trial_record(
         "status": result["status"],
         "eligible": result["eligible"],
         "score": result["score"],
+        "profile_status": result["profile"]["status"],
         "result": f"trials/{trial:04d}/result.json",
     }
 
@@ -98,12 +99,12 @@ def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
         trial = state["attempts"] + 1
         trial_dir = run_dir / "trials" / f"{trial:04d}"
         trial_dir.mkdir(parents=True)
-        digest = snapshot_candidate(worktree, trial_dir)
-        status = _git(worktree, "status", "--short")
-        (trial_dir / "git-status.txt").write_text(status + ("\n" if status else ""))
 
         try:
             paths = changed_paths(worktree)
+            digest = snapshot_candidate(worktree, trial_dir)
+            status = _git(worktree, "status", "--short")
+            (trial_dir / "git-status.txt").write_text(status + ("\n" if status else ""))
             blocked = [path for path in paths if not path_allowed(path, task.writable)]
             if blocked:
                 raise ValueError(f"write outside task writable paths: {', '.join(blocked)}")
@@ -111,8 +112,10 @@ def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
                 raise ValueError("candidate has no tracked changes")
             result = run_judge(task, worktree, trial_dir)
         except ValueError as exc:
+            digest = snapshot_candidate(worktree, trial_dir)
             result = {"status": "invalid", "eligible": False, "score": None,
-                      "metrics": {}, "checks": [], "artifacts": [], "summary": str(exc)}
+                      "metrics": {}, "checks": [], "artifacts": [],
+                      "profile": {"status": "skipped"}, "summary": str(exc)}
             write_json(trial_dir / "result.json", result)
 
         record = _trial_record(trial, state["best_trial"], hypothesis, digest, result)
@@ -184,21 +187,22 @@ def _create_run(task: Task, run_dir: Path) -> dict[str, Any]:
     return state
 
 
-def _prompt(task: Task, run_dir: Path, state: dict[str, Any]) -> str:
+def _prompt(task: Task, run_dir: Path, state: dict[str, Any], problem: str) -> str:
     eval_cmd = command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir),
                              "--hypothesis", "<short hypothesis>"])
     return f"""Run an Evox optimization campaign.
 
-Goal: {task.goal}
+User problem: {problem}
+Task contract: {task.goal}
 Task guide: {run_dir / 'task.md'}
 Candidate worktree: {state['worktree']}
 History: {run_dir / 'history.jsonl'}
 Budget: {task.budget} evaluated candidates, excluding resource_wait.
 Writable paths: {', '.join(task.writable)}
 
-Use the native `delegate` tool. Ask researcher and reviewer for read-only analysis; use exactly one worker at a time for edits. You are the coordinator and must not edit files yourself. For each trial: form one hypothesis, delegate implementation to worker, optionally delegate review, then run this exact formal command (replace only the placeholder text):
+Use the native `delegate` tool and execute autonomously. Use exactly one worker at a time; you are the coordinator and must not edit files yourself. For each trial: inspect formal history and profile evidence, ask researcher for one hypothesis, delegate implementation to worker, optionally delegate reviewer, then run this exact formal command (replace only the placeholder text):
 {eval_cmd}
-Only the judge result is evidence. On invalid/error, repair or revert before continuing. On resource_wait, retry later or stop; it does not consume budget. Continue until the budget is exhausted or no justified direction remains. Do not modify the task, judge, Evox framework, or paths outside the writable list."""
+After every result with profile_status=ok, delegate the profiler to interpret the referenced artifacts and drive the next hypothesis. Only judge output is evidence. On invalid/error, repair or revert before continuing. On resource_wait, retry later or stop; it does not consume budget. Continue until the budget is exhausted or no justified direction remains. Do not modify the task, judge, Evox framework, or paths outside the writable list."""
 
 
 def _restore_best(run_dir: Path, state: dict[str, Any]) -> None:
@@ -212,13 +216,13 @@ def _restore_best(run_dir: Path, state: dict[str, Any]) -> None:
         subprocess.run(["git", "apply", str(patch)], cwd=worktree, check=True)
 
 
-def run_campaign(task: Task, run_dir: Path, dry_run: bool) -> Path:
+def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path:
     run_dir = run_dir.resolve()
     if dry_run:
         state = {"worktree": str(run_dir / "worktree")}
     else:
         state = _create_run(task, run_dir)
-    prompt = _prompt(task, run_dir, state)
+    prompt = _prompt(task, run_dir, state, problem)
     extension = ROOT / ".pi" / "extensions" / "delegate.ts"
     default = ("pi", "--approve", "--mode", "json", "--no-session", "-e", str(extension),
                "--tools", "read,bash,delegate", "{prompt}")
@@ -243,11 +247,29 @@ def run_campaign(task: Task, run_dir: Path, dry_run: bool) -> Path:
     return run_dir
 
 
+def _task_path(value: str | None, problem: str) -> Path:
+    if value:
+        path = Path(value)
+        return path if path.exists() or "/" in value else ROOT / "tasks" / value / "task.toml"
+    local = Path("task.toml")
+    if local.exists():
+        return local
+    matches = [path for path in (ROOT / "tasks").glob("*/task.toml")
+               if path.parent.name.lower() in problem.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError("cannot select a task; run inside a task directory or pass --task")
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in {"run", "eval", "status", "-h", "--help"}:
+        argv.insert(0, "run")
     parser = argparse.ArgumentParser(prog="evox")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="start one native multi-agent campaign")
-    run.add_argument("task")
+    run.add_argument("problem", help="the optimization problem in natural language")
+    run.add_argument("--task", help="task.toml path or built-in task name (default: ./task.toml)")
     run.add_argument("--run-dir")
     run.add_argument("--dry-run", action="store_true")
     evaluate_parser = commands.add_parser("eval", help="run the trusted judge once")
@@ -259,9 +281,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "run":
-            task = load_task(args.task)
+            task = load_task(_task_path(args.task, args.problem))
             path = Path(args.run_dir).resolve() if args.run_dir else _default_run_dir(task)
-            print(run_campaign(task, path, args.dry_run))
+            print(run_campaign(task, path, args.problem, args.dry_run))
         elif args.command == "eval":
             print(json.dumps(evaluate(Path(args.run), args.hypothesis), indent=2, sort_keys=True))
         else:
