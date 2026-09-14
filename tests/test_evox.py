@@ -1,0 +1,85 @@
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from evox.cli import _create_run, evaluate
+from evox.judge import path_allowed, validate_result
+from evox.task import load_task
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def make_task(tmp_path: Path, *, budget: int = 3):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    (repo / "value.py").write_text("VALUE = 1\n")
+    (repo / "protected.txt").write_text("fixed\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    judge = task_dir / "judge.py"
+    judge.write_text(
+        "import argparse,json\n"
+        "from pathlib import Path\n"
+        "p=argparse.ArgumentParser(); p.add_argument('--candidate'); p.add_argument('--output'); a=p.parse_args()\n"
+        "ns={}; exec((Path(a.candidate)/'value.py').read_text(),ns); v=ns['VALUE']\n"
+        "status='resource_wait' if v == 3 else 'ok'\n"
+        "r={'status':status,'eligible':status=='ok','score':float(v) if status=='ok' else None,'metrics':{'value':v},'checks':[],'artifacts':[],'summary':status}\n"
+        "Path(a.output).write_text(json.dumps(r))\n"
+    )
+    (task_dir / "task.md").write_text("Increase value.\n")
+    task_file = task_dir / "task.toml"
+    task_file.write_text(
+        f'schema_version = 1\nname = "test"\ngoal = "increase value"\nrepo = "{repo}"\n'
+        f'budget = {budget}\nwritable = ["value.py"]\njudge = ["python", "{{task_dir}}/judge.py"]\n'
+    )
+    return load_task(task_file)
+
+
+def test_task_validation(tmp_path):
+    path = tmp_path / "bad.toml"
+    path.write_text('schema_version = 2\nname = "x"\n')
+    with pytest.raises(ValueError, match="missing task fields"):
+        load_task(path)
+
+
+def test_result_and_glob_validation():
+    assert validate_result({"status": "ok", "eligible": True, "score": 2.0})["score"] == 2.0
+    with pytest.raises(ValueError, match="finite"):
+        validate_result({"status": "ok", "eligible": True, "score": float("nan")})
+    assert path_allowed("src/a/b.py", ("src/**",))
+    assert not path_allowed("tests/a.py", ("src/**",))
+
+
+def test_baseline_evaluate_guard_and_resource_wait(tmp_path):
+    task = make_task(tmp_path)
+    run_dir = tmp_path / "run"
+    state = _create_run(task, run_dir)
+    assert state["best_score"] == 1.0
+
+    worktree = Path(state["worktree"])
+    (worktree / "value.py").write_text("VALUE = 2\n")
+    first = evaluate(run_dir, "increase to two")
+    assert first["score"] == 2.0
+    assert first["best_trial"] == 1
+
+    (worktree / "value.py").write_text("VALUE = 3\n")
+    waiting = evaluate(run_dir, "needs unavailable resource")
+    assert waiting["status"] == "resource_wait"
+    assert waiting["remaining"] == 2
+
+    (worktree / "protected.txt").write_text("changed\n")
+    blocked = evaluate(run_dir, "touch protected file")
+    assert blocked["status"] == "invalid"
+    assert "outside" in json.loads((run_dir / blocked["result"]).read_text())["summary"]
+    history = (run_dir / "history.jsonl").read_text().splitlines()
+    assert len(history) == 4

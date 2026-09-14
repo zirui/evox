@@ -1,0 +1,9 @@
+schema_version = 1
+name = "toy"
+goal = "Maximize VALUE without making it negative or greater than 10."
+repo = "../.."
+base = "HEAD"
+budget = 3
+timeout = 30
+writable = ["tasks/toy/project/value.py"]
+judge = ["python3", "{task_dir}/judge.py"]

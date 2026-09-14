@@ -1,0 +1,112 @@
+# Evox
+
+**A native multi-agent system for self-evolving ML optimization.**
+
+Evox gives a native coding-agent team one generic optimization loop while keeping measurement in a deterministic, task-owned judge. It is deliberately small: one task contract, one higher-is-better score, one candidate worktree, one formal evaluation command.
+
+## Why
+
+The useful ideas retained from auto-kernel are:
+
+- the judge—not agent prose—is the source of truth;
+- candidates are content-addressed and linked to their parent trial;
+- only one worker writes a candidate worktree;
+- infrastructure waits are not scientific failures and do not consume budget;
+- cheap checks belong before expensive E2E evaluation.
+
+Domain policy does **not** belong in Evox. Kernel correctness, validation loss, throughput, time-to-quality, MLPerf convergence, Slurm topology, and profiling remain inside each task's judge.
+
+## Install and try
+
+```bash
+cd /shared_nfs/zirui/code/evox
+python3 -m pip install -e .
+git add . && git commit -m 'initial evox'  # runs require a clean git revision
+evox run tasks/toy/task.toml --dry-run
+```
+
+Without `--dry-run`, Evox creates an isolated git worktree, measures the baseline, and starts exactly one Pi primary session. That primary delegates in-process to the checked-in `researcher`, `worker`, and `reviewer`; Python does not launch one CLI per role.
+
+```bash
+evox run /path/to/task.toml --run-dir /path/outside/repo/run-001
+evox status /path/outside/repo/run-001
+evox eval --run /path/outside/repo/run-001 --hypothesis "fuse optimizer updates"
+```
+
+`eval` is normally called by the primary session. It rejects out-of-scope diffs, invokes the judge, validates its result, appends history, and updates the best trial.
+
+## Task contract
+
+A task is only `task.toml`, `task.md`, and an executable judge:
+
+```toml
+schema_version = 1
+name = "flux1"
+goal = "Minimize time to target loss without violating convergence."
+repo = "/shared_nfs/zirui/code/OmniFlow"
+base = "HEAD"
+budget = 20
+timeout = 21600
+
+writable = [
+  "examples/mlperf/flux1/**",
+  "src/omniflow/**",
+]
+
+judge = ["python3", "{task_dir}/judge.py"]
+```
+
+Paths in `writable` are repository-relative globs. Candidate changes must be to already tracked files in the list. The source repository must be clean, and the run directory must be outside it. `primary_command` may optionally replace the default Pi argv; include `{prompt}` where the generated campaign prompt should appear. This is a process override, not a second backend API.
+
+Evox appends these arguments to `judge`:
+
+```text
+--candidate <isolated-worktree> --output <temporary-json-path>
+```
+
+The judge must write:
+
+```json
+{
+  "status": "ok",
+  "eligible": true,
+  "score": 1.083,
+  "metrics": {"throughput": 4812, "validation_loss": 0.581},
+  "checks": [{"name": "convergence", "passed": true}],
+  "artifacts": ["logs/train.log"],
+  "summary": "Reached target loss."
+}
+```
+
+`score` is always higher-is-better. Only `status=ok` plus `eligible=true` can become best. Status is one of `ok`, `invalid`, `resource_wait`, or `error`; `resource_wait` does not consume the candidate budget. The judge may internally run any cheap-to-expensive ladder, but Evox has no kernel-specific fixed tiers.
+
+## Adapting workloads
+
+- **Kernels:** wrap the existing compile, reference-correctness, benchmark, and profiling harness in a judge. Keep compiler/reference files outside `writable`.
+- **`e2e_train_step`:** keep the architecture block frozen; judge a short loss check before fixed-budget samples/sec or time-to-loss.
+- **`mini_gpt_autoresearch`:** keep data and token budget fixed; a natural score is `baseline_val_loss / candidate_val_loss`.
+- **MLPerf Flux:** let the judge call `examples/mlperf/flux1/run_with_docker_slurm.sh`, first with the one-step smoke settings and then the qualified profile. Eligibility must include validation loss `<= 0.586`; score can combine time-to-quality and cost.
+- **MLPerf gpt-oss-20b:** let its judge own Primus launch, prewarm/cache provenance, convergence, topology checks, and result parsing.
+
+Do not teach Evox about Docker, Slurm, GPUs, model types, or benchmark-specific metric names. A judge can report `resource_wait` for unavailable nodes, data, images, or rendezvous failures.
+
+## Run artifacts
+
+```text
+<run>/
+  task.toml
+  task.md
+  state.json
+  history.jsonl
+  summary.md
+  agent.stdout.log
+  agent.stderr.log
+  worktree/
+  trials/0000/{result.json,stdout.log,stderr.log,diff.patch,candidate.sha256}
+```
+
+Trial `0000` is the measured baseline. Every later record is append-only. At campaign end the worktree is reset to the best recorded patch.
+
+## Safety boundary
+
+Evox hashes the original task, guide, and file-valued judge arguments; checks git changes against `writable`; and preserves raw judge output. This protects evidence from accidental agent edits. It is **not** OS-level isolation: candidate code and the judge run with the caller's permissions. Use containers, Slurm controls, or a sandbox for untrusted code and expensive workloads.

@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .judge import (
+    changed_paths,
+    path_allowed,
+    read_json,
+    run_judge,
+    snapshot_candidate,
+    write_json,
+)
+from .task import Task, command_text, expand_argv, load_task
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()
+
+
+def _trusted_files(task: Task) -> list[Path]:
+    paths = [task.path]
+    guide = task.path.with_name("task.md")
+    if guide.exists():
+        paths.append(guide)
+    for item in expand_argv(task.judge, task):
+        path = Path(item)
+        if path.is_file():
+            paths.append(path.resolve())
+    return sorted(set(paths))
+
+
+def _hashes(paths: list[Path]) -> dict[str, str]:
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
+def _assert_integrity(state: dict[str, Any]) -> None:
+    for name, expected in state["trusted_hashes"].items():
+        path = Path(name)
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise RuntimeError(f"trusted file changed: {path}")
+
+
+@contextmanager
+def _locked(run_dir: Path):
+    lock = (run_dir / ".lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def _append_history(run_dir: Path, record: dict[str, Any]) -> None:
+    with (run_dir / "history.jsonl").open("a") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def _trial_record(
+    trial: int, parent: int | None, hypothesis: str, digest: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "trial": trial,
+        "parent": parent,
+        "hypothesis": hypothesis,
+        "candidate_sha256": digest,
+        "status": result["status"],
+        "eligible": result["eligible"],
+        "score": result["score"],
+        "result": f"trials/{trial:04d}/result.json",
+    }
+
+
+def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    with _locked(run_dir):
+        state = read_json(run_dir / "state.json")
+        if not state:
+            raise ValueError(f"not an Evox run: {run_dir}")
+        _assert_integrity(state)
+        task = load_task(state["task_path"])
+        if state["consumed"] >= state["budget"]:
+            raise RuntimeError("trial budget exhausted")
+        worktree = Path(state["worktree"])
+        trial = state["attempts"] + 1
+        trial_dir = run_dir / "trials" / f"{trial:04d}"
+        trial_dir.mkdir(parents=True)
+        digest = snapshot_candidate(worktree, trial_dir)
+        status = _git(worktree, "status", "--short")
+        (trial_dir / "git-status.txt").write_text(status + ("\n" if status else ""))
+
+        try:
+            paths = changed_paths(worktree)
+            blocked = [path for path in paths if not path_allowed(path, task.writable)]
+            if blocked:
+                raise ValueError(f"write outside task writable paths: {', '.join(blocked)}")
+            if not paths:
+                raise ValueError("candidate has no tracked changes")
+            result = run_judge(task, worktree, trial_dir)
+        except ValueError as exc:
+            result = {"status": "invalid", "eligible": False, "score": None,
+                      "metrics": {}, "checks": [], "artifacts": [], "summary": str(exc)}
+            write_json(trial_dir / "result.json", result)
+
+        record = _trial_record(trial, state["best_trial"], hypothesis, digest, result)
+        _append_history(run_dir, record)
+        state["attempts"] = trial
+        if result["status"] != "resource_wait":
+            state["consumed"] += 1
+        if result["status"] == "ok" and result["eligible"] and result["score"] > state["best_score"]:
+            state["best_trial"] = trial
+            state["best_score"] = result["score"]
+        write_json(run_dir / "state.json", state)
+        if result["status"] != "resource_wait":
+            _restore_best(run_dir, state)
+        return {**record, "best_trial": state["best_trial"], "best_score": state["best_score"],
+                "remaining": state["budget"] - state["consumed"]}
+
+
+def _default_run_dir(task: Task) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return task.repo.parent / f".{task.repo.name}-evox" / f"{task.name}-{stamp}"
+
+
+def _create_run(task: Task, run_dir: Path) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    try:
+        run_dir.relative_to(task.repo)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("run directory must be outside the source repository")
+    if run_dir.exists():
+        raise FileExistsError(run_dir)
+    if _git(task.repo, "status", "--porcelain"):
+        raise RuntimeError("source repository must be clean before starting a run")
+
+    run_dir.mkdir(parents=True)
+    worktree = run_dir / "worktree"
+    base_commit = _git(task.repo, "rev-parse", task.base)
+    subprocess.run(["git", "worktree", "add", "--detach", str(worktree), base_commit],
+                   cwd=task.repo, check=True, capture_output=True, text=True)
+    shutil.copy2(task.path, run_dir / "task.toml")
+    if task.path.with_name("task.md").exists():
+        shutil.copy2(task.path.with_name("task.md"), run_dir / "task.md")
+
+    state = {
+        "schema_version": 1,
+        "task_path": str(task.path),
+        "task_name": task.name,
+        "worktree": str(worktree),
+        "base_commit": base_commit,
+        "budget": task.budget,
+        "attempts": 0,
+        "consumed": 0,
+        "best_trial": 0,
+        "best_score": None,
+        "trusted_hashes": _hashes(_trusted_files(task)),
+    }
+    write_json(run_dir / "state.json", state)
+    baseline_dir = run_dir / "trials" / "0000"
+    result = run_judge(task, worktree, baseline_dir)
+    if result["status"] != "ok" or not result["eligible"]:
+        raise RuntimeError(f"baseline is not eligible: {result['summary']}")
+    if changed_paths(worktree):
+        raise RuntimeError("judge modified the baseline worktree")
+    digest = snapshot_candidate(worktree, baseline_dir)
+    state["best_score"] = result["score"]
+    write_json(run_dir / "state.json", state)
+    _append_history(run_dir, _trial_record(0, None, "baseline", digest, result))
+    return state
+
+
+def _prompt(task: Task, run_dir: Path, state: dict[str, Any]) -> str:
+    eval_cmd = command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir),
+                             "--hypothesis", "<short hypothesis>"])
+    return f"""Run an Evox optimization campaign.
+
+Goal: {task.goal}
+Task guide: {run_dir / 'task.md'}
+Candidate worktree: {state['worktree']}
+History: {run_dir / 'history.jsonl'}
+Budget: {task.budget} evaluated candidates, excluding resource_wait.
+Writable paths: {', '.join(task.writable)}
+
+Use the native `delegate` tool. Ask researcher and reviewer for read-only analysis; use exactly one worker at a time for edits. You are the coordinator and must not edit files yourself. For each trial: form one hypothesis, delegate implementation to worker, optionally delegate review, then run this exact formal command (replace only the placeholder text):
+{eval_cmd}
+Only the judge result is evidence. On invalid/error, repair or revert before continuing. On resource_wait, retry later or stop; it does not consume budget. Continue until the budget is exhausted or no justified direction remains. Do not modify the task, judge, Evox framework, or paths outside the writable list."""
+
+
+def _restore_best(run_dir: Path, state: dict[str, Any]) -> None:
+    worktree = Path(state["worktree"])
+    subprocess.run(["git", "reset", "--hard", state["base_commit"]], cwd=worktree, check=True,
+                   capture_output=True, text=True)
+    subprocess.run(["git", "clean", "-fd"], cwd=worktree, check=True, capture_output=True, text=True)
+    best = state["best_trial"]
+    patch = run_dir / "trials" / f"{best:04d}" / "diff.patch"
+    if best and patch.stat().st_size:
+        subprocess.run(["git", "apply", str(patch)], cwd=worktree, check=True)
+
+
+def run_campaign(task: Task, run_dir: Path, dry_run: bool) -> Path:
+    run_dir = run_dir.resolve()
+    if dry_run:
+        state = {"worktree": str(run_dir / "worktree")}
+    else:
+        state = _create_run(task, run_dir)
+    prompt = _prompt(task, run_dir, state)
+    extension = ROOT / ".pi" / "extensions" / "delegate.ts"
+    default = ("pi", "--approve", "--mode", "json", "--no-session", "-e", str(extension),
+               "--tools", "read,bash,delegate", "{prompt}")
+    command = task.primary_command or default
+    argv = expand_argv(command, task, prompt=prompt)
+    if not any("{prompt}" in item for item in command):
+        argv.append(prompt)
+    if dry_run:
+        print(json.dumps({"run": str(run_dir), "worktree": state["worktree"], "argv": argv}, indent=2))
+        return run_dir
+
+    env = {**os.environ, "EVOX_ROOT": str(ROOT), "EVOX_WORKTREE": state["worktree"],
+           "EVOX_EVAL_PREFIX": command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir)])}
+    with (run_dir / "agent.stdout.log").open("w") as stdout, (run_dir / "agent.stderr.log").open("w") as stderr:
+        completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)
+    state = read_json(run_dir / "state.json")
+    _restore_best(run_dir, state)
+    summary = (f"# {task.name}\n\nBest trial: {state['best_trial']}\n\n"
+               f"Best score: {state['best_score']}\n\nConsumed budget: {state['consumed']}/{state['budget']}\n\n"
+               f"Primary exit code: {completed.returncode}\n")
+    (run_dir / "summary.md").write_text(summary)
+    return run_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="evox")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="start one native multi-agent campaign")
+    run.add_argument("task")
+    run.add_argument("--run-dir")
+    run.add_argument("--dry-run", action="store_true")
+    evaluate_parser = commands.add_parser("eval", help="run the trusted judge once")
+    evaluate_parser.add_argument("--run", required=True)
+    evaluate_parser.add_argument("--hypothesis", required=True)
+    status = commands.add_parser("status", help="show campaign state")
+    status.add_argument("run")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "run":
+            task = load_task(args.task)
+            path = Path(args.run_dir).resolve() if args.run_dir else _default_run_dir(task)
+            print(run_campaign(task, path, args.dry_run))
+        elif args.command == "eval":
+            print(json.dumps(evaluate(Path(args.run), args.hypothesis), indent=2, sort_keys=True))
+        else:
+            print(json.dumps(read_json(Path(args.run) / "state.json"), indent=2, sort_keys=True))
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"evox: {exc}", file=sys.stderr)
+        return 1
+    return 0
