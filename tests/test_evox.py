@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from evox.cli import _create_run, _task_path, evaluate
+from evox.cli import _create_run, _task_path, evaluate, run_campaign
 from evox.judge import path_allowed, validate_result
 from evox.task import load_task
 
@@ -47,6 +47,26 @@ def make_task(tmp_path: Path, *, budget: int = 3):
 
 def test_builtin_task_is_inferred_from_problem():
     assert _task_path(None, "optimize rmsnorm_bwd on MI355X").parent.name == "rmsnorm_bwd"
+
+
+def test_default_primary_disables_extension_discovery(tmp_path, capsys):
+    task = make_task(tmp_path)
+    run_campaign(task, tmp_path / "dry-run", "optimize", dry_run=True)
+    argv = json.loads(capsys.readouterr().out)["argv"]
+    assert argv[argv.index("--no-extensions") + 1:][:2] == [
+        "-e", str(Path(__file__).parents[1] / ".pi/extensions/delegate.ts")
+    ]
+
+
+def test_nonzero_primary_exit_fails_campaign(tmp_path):
+    task = make_task(tmp_path)
+    with task.path.open("a") as handle:
+        handle.write('primary_command = ["python", "-c", "raise SystemExit(7)"]\n')
+    task = load_task(task.path)
+    run_dir = tmp_path / "failed-run"
+    with pytest.raises(RuntimeError, match="primary command failed with exit code 7"):
+        run_campaign(task, run_dir, "optimize", dry_run=False)
+    assert "Primary exit code: 7" in (run_dir / "summary.md").read_text()
 
 
 def test_task_validation(tmp_path):

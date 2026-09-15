@@ -224,8 +224,8 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
         state = _create_run(task, run_dir)
     prompt = _prompt(task, run_dir, state, problem)
     extension = ROOT / ".pi" / "extensions" / "delegate.ts"
-    default = ("pi", "--approve", "--mode", "json", "--no-session", "-e", str(extension),
-               "--tools", "read,bash,delegate", "{prompt}")
+    default = ("pi", "--approve", "--mode", "json", "--no-session", "--no-extensions",
+               "-e", str(extension), "--tools", "read,bash,delegate", "{prompt}")
     command = task.primary_command or default
     argv = expand_argv(command, task, prompt=prompt)
     if not any("{prompt}" in item for item in command):
@@ -244,6 +244,11 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
                f"Best score: {state['best_score']}\n\nConsumed budget: {state['consumed']}/{state['budget']}\n\n"
                f"Primary exit code: {completed.returncode}\n")
     (run_dir / "summary.md").write_text(summary)
+    if completed.returncode:
+        raise RuntimeError(
+            f"primary command failed with exit code {completed.returncode}; "
+            f"see {run_dir / 'agent.stderr.log'}"
+        )
     return run_dir
 
 
