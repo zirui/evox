@@ -234,7 +234,8 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
         print(json.dumps({"run": str(run_dir), "worktree": state["worktree"], "argv": argv}, indent=2))
         return run_dir
 
-    env = {**os.environ, "EVOX_ROOT": str(ROOT), "EVOX_WORKTREE": state["worktree"],
+    env = {**os.environ, "EVOX_ROOT": str(ROOT), "EVOX_SOURCE_ROOT": str(ROOT),
+           "EVOX_WORKTREE": state["worktree"],
            "EVOX_EVAL_PREFIX": command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir)])}
     with (run_dir / "agent.stdout.log").open("w") as stdout, (run_dir / "agent.stderr.log").open("w") as stderr:
         completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)
@@ -248,6 +249,10 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
         raise RuntimeError(
             f"primary command failed with exit code {completed.returncode}; "
             f"see {run_dir / 'agent.stderr.log'}"
+        )
+    if state["attempts"] == 0:
+        raise RuntimeError(
+            f"primary completed without a candidate trial; see {run_dir / 'agent.stdout.log'}"
         )
     return run_dir
 

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   createAgentSession,
   DefaultResourceLoader,
+  getAgentDir,
   ModelRuntime,
   parseFrontmatter,
   SessionManager,
@@ -65,6 +66,7 @@ export default function (pi: ExtensionAPI) {
       const tools = parsed.frontmatter.tools.split(",").map((item) => item.trim());
       const loader = new DefaultResourceLoader({
         cwd: worktree,
+        agentDir: getAgentDir(),
         noExtensions: true,
         noPromptTemplates: true,
         noThemes: true,

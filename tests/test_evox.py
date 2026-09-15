@@ -69,6 +69,20 @@ def test_nonzero_primary_exit_fails_campaign(tmp_path):
     assert "Primary exit code: 7" in (run_dir / "summary.md").read_text()
 
 
+def test_zero_exit_without_candidate_trial_fails_campaign(tmp_path):
+    task = make_task(tmp_path)
+    with task.path.open("a") as handle:
+        handle.write(
+            "primary_command = [\"python\", \"-c\", "
+            "\"import os; assert os.environ['EVOX_SOURCE_ROOT']\"]\n"
+        )
+    task = load_task(task.path)
+    run_dir = tmp_path / "empty-run"
+    with pytest.raises(RuntimeError, match="completed without a candidate trial"):
+        run_campaign(task, run_dir, "optimize", dry_run=False)
+    assert "Consumed budget: 0/3" in (run_dir / "summary.md").read_text()
+
+
 def test_task_validation(tmp_path):
     path = tmp_path / "bad.toml"
     path.write_text('schema_version = 2\nname = "x"\n')
@@ -86,6 +100,17 @@ def test_result_and_glob_validation():
         validate_result({"status": "ok", "eligible": True, "score": 1.0})
     assert path_allowed("src/a/b.py", ("src/**",))
     assert not path_allowed("tests/a.py", ("src/**",))
+
+
+def test_judge_preserves_explicit_source_root(tmp_path, monkeypatch):
+    task = make_task(tmp_path)
+    judge = task.path.with_name("judge.py")
+    judge.write_text(
+        "import os\nassert os.environ.get('EVOX_SOURCE_ROOT') == '/source/root'\n"
+        + judge.read_text()
+    )
+    monkeypatch.setenv("EVOX_SOURCE_ROOT", "/source/root")
+    _create_run(task, tmp_path / "run")
 
 
 def test_baseline_evaluate_guard_and_resource_wait(tmp_path):
