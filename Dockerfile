@@ -72,3 +72,6 @@ RUN set -euxo pipefail; \
     hipcc --version; \
     rocprofv3 --version || true; \
     PYTHONPATH= python3 -c 'import flydsl; print(flydsl.__version__, flydsl.__file__)'
+
+# Preserve the Flux training image's default working directory and command.
+WORKDIR /workspace/

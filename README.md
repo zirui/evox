@@ -97,10 +97,10 @@ The judge must write:
 All checked-in ROCm/GPU tasks run their judge through `run_docker.sh`. The default image is:
 
 ```text
-zirui3/nemo-mlperf-rocm:v0.2-flydsl-v0.2.3
+zirui3/evox:v0.1
 ```
 
-Override it with `EVOX_DOCKER_IMAGE`. The launcher exposes `/dev/kfd` and `/dev/dri`, preserves supplementary groups, and mounts the candidate run read-write while mounting Evox, auto-kernel, kernel-evals, and rocprof-skill read-only at their existing absolute paths. The image-owned FlyDSL install is preserved; set `EVOX_AITER_ROOT` only when a compatible host AITER checkout is intentionally required.
+`zirui3/evox:v0.1` is based on `zirui3/primus-v26.3-flux-mxfp4:v0.2` and adds FlyDSL 0.2.4 plus the matching LLVM/MLIR mutation toolchain. Override it with `EVOX_DOCKER_IMAGE`. The launcher exposes `/dev/kfd` and `/dev/dri`, preserves supplementary groups, and mounts the candidate run read-write while mounting Evox, auto-kernel, kernel-evals, and rocprof-skill read-only at their existing absolute paths. The image-owned FlyDSL install is preserved; set `EVOX_AITER_ROOT` only when a compatible host AITER checkout is intentionally required.
 
 A GPU task opts into the common launcher directly in its task contract:
 

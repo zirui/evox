@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${EVOX_DOCKER_IMAGE:-zirui3/nemo-mlperf-rocm:v0.2-flydsl-v0.2.3}"
+IMAGE="${EVOX_DOCKER_IMAGE:-zirui3/evox:v0.1}"
 CODE_ROOT="${EVOX_CODE_ROOT:-/shared_nfs/zirui/code}"
 EVOX_ROOT="${EVOX_SOURCE_ROOT:-${CODE_ROOT}/evox}"
 RUN_ROOT="${EVOX_RUN_ROOT:-${CODE_ROOT}/.evox-evox}"
