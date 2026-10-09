@@ -1,0 +1,19 @@
+schema_version = 1
+name = "flux1"
+goal = "Raise one-node Pareto-B or zero-BF16 Flux throughput to 100 samples/GPU/s before DCCS four-node qualification."
+repo = "/shared_nfs/zirui/code/OmniFlow-evox-flux1"
+base = "d94824d37f30bfd9fb7df8ba795511f7a1cf856e"
+budget = 12
+timeout = 5400
+
+writable = [
+  "examples/mlperf/flux1/config_1n_gbs1024*.sh",
+  "examples/mlperf/flux1/config_4n_gbs1024*.sh",
+  "examples/mlperf/flux1/config_common.sh",
+  "examples/mlperf/flux1/flux.1_schnell_t2i-native.yaml",
+  "src/omniflow/models/flux/mxfp4.py",
+  "src/omniflow/models/registrations/flux.py",
+  "src/omniflow/trainers/fsdp2.py",
+]
+
+judge = ["python3", "{task_dir}/judge.py"]

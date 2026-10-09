@@ -1,0 +1,18 @@
+schema_version = 1
+name = "flux1-mxfp4"
+goal = "Optimize the shared Pareto-B/zero-BF16 MXFP4 kernels and reach 100 samples/GPU/s on one MI355X node."
+repo = "/shared_nfs/zirui/code/Primus-Turbo-evox-flux1"
+base = "e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0"
+budget = 20
+timeout = 5400
+
+writable = [
+  "primus_turbo/flydsl/gemm/gemm_mxfp4_kernel.py",
+  "primus_turbo/flydsl/quantization/mxfp4_quant_kernel.py",
+]
+
+judge = [
+  "python3", "{task_dir}/judge.py",
+  "--runner", "{task_dir}/runner.py",
+  "--kernel-bench", "{task_dir}/kernel_bench.py",
+]
