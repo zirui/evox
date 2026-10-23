@@ -1,0 +1,13 @@
+schema_version = 1
+name = "agentx_mi355x"
+goal = "Maximize DeepSeek-V4.1-Flash AgentX C64 output throughput on 4 AMD MI355X GPUs while preserving the canonical replay contract."
+repo = "/shared_nfs/zirui/code/InferenceX-evox-agentx"
+base = "b8283ffe94bb71b03fc4928e6cae08199d224a75"
+budget = 12
+timeout = 32400
+
+writable = [
+  "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml",
+]
+
+judge = ["python3", "{task_dir}/judge.py"]

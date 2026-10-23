@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,8 @@ def _append_history(run_dir: Path, record: dict[str, Any]) -> None:
 
 
 def _trial_record(
-    trial: int, parent: int | None, hypothesis: str, digest: str, result: dict[str, Any]
+    trial: int, parent: int | None, hypothesis: str, digest: str,
+    result: dict[str, Any], evaluated_at: str, judge_duration_s: float,
 ) -> dict[str, Any]:
     return {
         "trial": trial,
@@ -81,6 +83,8 @@ def _trial_record(
         "eligible": result["eligible"],
         "score": result["score"],
         "profile_status": result["profile"]["status"],
+        "evaluated_at": evaluated_at,
+        "judge_duration_s": round(judge_duration_s, 6),
         "result": f"trials/{trial:04d}/result.json",
     }
 
@@ -100,6 +104,8 @@ def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
         trial_dir = run_dir / "trials" / f"{trial:04d}"
         trial_dir.mkdir(parents=True)
 
+        evaluated_at = datetime.now(timezone.utc).isoformat()
+        judge_duration_s = 0.0
         try:
             paths = changed_paths(worktree)
             digest = snapshot_candidate(worktree, trial_dir)
@@ -110,7 +116,10 @@ def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
                 raise ValueError(f"write outside task writable paths: {', '.join(blocked)}")
             if not paths:
                 raise ValueError("candidate has no tracked changes")
+            evaluated_at = datetime.now(timezone.utc).isoformat()
+            started = time.monotonic()
             result = run_judge(task, worktree, trial_dir)
+            judge_duration_s = time.monotonic() - started
         except ValueError as exc:
             digest = snapshot_candidate(worktree, trial_dir)
             result = {"status": "invalid", "eligible": False, "score": None,
@@ -118,7 +127,10 @@ def evaluate(run_dir: Path, hypothesis: str) -> dict[str, Any]:
                       "profile": {"status": "skipped"}, "summary": str(exc)}
             write_json(trial_dir / "result.json", result)
 
-        record = _trial_record(trial, state["best_trial"], hypothesis, digest, result)
+        record = _trial_record(
+            trial, state["best_trial"], hypothesis, digest, result,
+            evaluated_at, judge_duration_s,
+        )
         _append_history(run_dir, record)
         state["attempts"] = trial
         if result["status"] != "resource_wait":
@@ -175,7 +187,10 @@ def _create_run(task: Task, run_dir: Path) -> dict[str, Any]:
     }
     write_json(run_dir / "state.json", state)
     baseline_dir = run_dir / "trials" / "0000"
+    evaluated_at = datetime.now(timezone.utc).isoformat()
+    started = time.monotonic()
     result = run_judge(task, worktree, baseline_dir)
+    judge_duration_s = time.monotonic() - started
     if result["status"] != "ok" or not result["eligible"]:
         raise RuntimeError(f"baseline is not eligible: {result['summary']}")
     if changed_paths(worktree):
@@ -183,7 +198,12 @@ def _create_run(task: Task, run_dir: Path) -> dict[str, Any]:
     digest = snapshot_candidate(worktree, baseline_dir)
     state["best_score"] = result["score"]
     write_json(run_dir / "state.json", state)
-    _append_history(run_dir, _trial_record(0, None, "baseline", digest, result))
+    _append_history(
+        run_dir,
+        _trial_record(
+            0, None, "baseline", digest, result, evaluated_at, judge_duration_s
+        ),
+    )
     return state
 
 
@@ -241,8 +261,29 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
         completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)
     state = read_json(run_dir / "state.json")
     _restore_best(run_dir, state)
+    history = [
+        json.loads(line)
+        for line in (run_dir / "history.jsonl").read_text().splitlines()
+    ]
+    counts = {status: sum(row["status"] == status for row in history)
+              for status in ("ok", "invalid", "resource_wait", "error")}
+    judge_time = sum(row["judge_duration_s"] for row in history)
+    wait_time = sum(row["judge_duration_s"] for row in history
+                    if row["status"] == "resource_wait")
+    improvements = sum(
+        row["eligible"] and row["parent"] is not None
+        and row["score"] > history[row["parent"]]["score"]
+        for row in history
+    )
+    span = (
+        datetime.fromisoformat(history[-1]["evaluated_at"])
+        - datetime.fromisoformat(history[0]["evaluated_at"])
+    ).total_seconds()
     summary = (f"# {task.name}\n\nBest trial: {state['best_trial']}\n\n"
                f"Best score: {state['best_score']}\n\nConsumed budget: {state['consumed']}/{state['budget']}\n\n"
+               f"Trial status: {counts}\n\nJudge time: {judge_time:.3f}s "
+               f"(resource wait: {wait_time:.3f}s)\n\n"
+               f"Improvements: {improvements}\n\nTrial span: {span:.3f}s\n\n"
                f"Primary exit code: {completed.returncode}\n")
     (run_dir / "summary.md").write_text(summary)
     if completed.returncode:

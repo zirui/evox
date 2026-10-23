@@ -113,6 +113,7 @@ This keeps Docker out of the Python core and lets non-GPU tasks stay lightweight
 ## Adapting workloads
 
 - **Kernels:** wrap the existing compile, reference-correctness, benchmark, and profiling harness in a judge. Keep compiler/reference files outside `writable`. `tasks/rmsnorm_bwd` is the first real case: it adopts auto-kernel's FlyDSL seed, all-case kernel-evals validation, fresh-input timing, rocprofv3 trace, PMC counters, and parsed profile summaries.
+- **AgentX on MI355X:** `tasks/agentx_mi355x` pins one InferenceX recipe and accepts only a canonical one-hour AgentX result. A trusted task-local runner performs a 1,200-second screen first; that screen can reject a broken candidate but never supplies the formal score. See its task guide for the runner and provenance contract.
 - **`e2e_train_step`:** keep the architecture block frozen; judge a short loss check before fixed-budget samples/sec or time-to-loss.
 - **`mini_gpt_autoresearch`:** keep data and token budget fixed; a natural score is `baseline_val_loss / candidate_val_loss`.
 - **MLPerf Flux:** let the judge call `examples/mlperf/flux1/run_with_docker_slurm.sh`, first with the one-step smoke settings and then the qualified profile. Eligibility must include validation loss `<= 0.586`; score can combine time-to-quality and cost.
@@ -136,7 +137,7 @@ Do not teach Evox about Docker, Slurm, GPUs, model types, or benchmark-specific 
   trials/0001/<task-owned profile artifacts>
 ```
 
-Trial `0000` is the measured baseline. Every later record is append-only. At campaign end the worktree is reset to the best recorded patch.
+Trial `0000` is the measured baseline. Every later record is append-only. Each history record includes the UTC judge start time and its wall duration; candidates rejected before the judge record zero duration. The campaign summary aggregates status counts, judge and resource-wait time, improvements, and the first-to-last trial span. At campaign end the worktree is reset to the best recorded patch.
 
 ## Safety boundary
 

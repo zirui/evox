@@ -66,7 +66,12 @@ def test_nonzero_primary_exit_fails_campaign(tmp_path):
     run_dir = tmp_path / "failed-run"
     with pytest.raises(RuntimeError, match="primary command failed with exit code 7"):
         run_campaign(task, run_dir, "optimize", dry_run=False)
-    assert "Primary exit code: 7" in (run_dir / "summary.md").read_text()
+    summary = (run_dir / "summary.md").read_text()
+    assert "Primary exit code: 7" in summary
+    assert "Trial status: {'ok': 1, 'invalid': 0, 'resource_wait': 0, 'error': 0}" in summary
+    assert "Judge time:" in summary
+    assert "Improvements: 0" in summary
+    assert "Trial span: 0.000s" in summary
 
 
 def test_zero_exit_without_candidate_trial_fails_campaign(tmp_path):
@@ -113,11 +118,23 @@ def test_judge_preserves_explicit_source_root(tmp_path, monkeypatch):
     _create_run(task, tmp_path / "run")
 
 
+def test_prejudge_invalid_has_zero_judge_duration(tmp_path):
+    task = make_task(tmp_path)
+    run_dir = tmp_path / "run"
+    _create_run(task, run_dir)
+    record = evaluate(run_dir, "no change")
+    assert record["status"] == "invalid"
+    assert record["judge_duration_s"] == 0
+
+
 def test_baseline_evaluate_guard_and_resource_wait(tmp_path):
     task = make_task(tmp_path)
     run_dir = tmp_path / "run"
     state = _create_run(task, run_dir)
     assert state["best_score"] == 1.0
+    baseline = json.loads((run_dir / "history.jsonl").read_text().splitlines()[0])
+    assert baseline["evaluated_at"].endswith("+00:00")
+    assert baseline["judge_duration_s"] >= 0
 
     worktree = Path(state["worktree"])
     (worktree / "value.py").write_text("VALUE = 2\n")
@@ -136,5 +153,11 @@ def test_baseline_evaluate_guard_and_resource_wait(tmp_path):
     blocked = evaluate(run_dir, "touch protected file")
     assert blocked["status"] == "invalid"
     assert "outside" in json.loads((run_dir / blocked["result"]).read_text())["summary"]
-    history = (run_dir / "history.jsonl").read_text().splitlines()
+    history = [json.loads(line) for line in (run_dir / "history.jsonl").read_text().splitlines()]
     assert len(history) == 4
+    assert all(row["evaluated_at"].endswith("+00:00") for row in history)
+    assert all(row["judge_duration_s"] >= 0 for row in history)
+    assert history[-1]["judge_duration_s"] == 0
+    blocked_result = json.loads((run_dir / history[-1]["result"]).read_text())
+    assert "evaluated_at" not in blocked_result
+    assert "judge_duration_s" not in blocked_result
