@@ -1,0 +1,9 @@
+schema_version = 1
+name = "mxfp4_gemm"
+goal = "Optimize the FlyDSL MXFP4 dense GEMM for FLUX MBS32 on AMD MI355X."
+repo = "/shared_nfs/zirui/code/Primus-Turbo-main"
+base = "84e0457157bd077561cb34e3cb526aeaa28635f2"
+budget = 20
+timeout = 4800
+writable = ["primus_turbo/flydsl/gemm/gemm_mxfp4_kernel.py"]
+judge = ["bash", "{task_dir}/run_judge.sh"]
