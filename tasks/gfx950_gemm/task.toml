@@ -1,0 +1,9 @@
+schema_version = 1
+name = "gfx950_gemm"
+goal = "Improve graph-v1 logical BF16 NT GEMM latency versus the contract-declared reference on MI355X: Turbo HIPBLASLt for aligned tasks, PyTorch for padded tasks. Include the entire logical pipeline and preserve frozen numerical gates and observed dispatch. Experimental eligibility is not full kernel/machine verification."
+repo = "../.."
+base = "HEAD"
+budget = 10
+timeout = 960
+writable = ["tasks/gfx950_gemm/bf16_nt_seed.json"]
+judge = ["bash", "{task_dir}/run.sh"]
