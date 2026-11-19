@@ -7,3 +7,16 @@ budget = 10
 timeout = 960
 writable = ["tasks/gfx950_gemm/bf16_nt_seed.json"]
 judge = ["bash", "{task_dir}/run.sh"]
+
+# Task data: logical problem and physical allocation, not compiler cases.
+[contracts]
+bf16_nt_128_512_512_v0 = [[128, 512, 512], [128, 512, 512]]
+bf16_nt_8192_576_7168_v1 = [[8192, 576, 7168], [8192, 576, 7168]]
+bf16_nt_4096_6144_4096_holdout_v1 = [[4096, 6144, 4096], [4096, 6144, 4096]]
+bf16_nt_127_511_511_padded_v1 = [[127, 511, 511], [128, 512, 512]]
+bf16_nt_127_129_127_padded_v1 = [[127, 129, 127], [128, 512, 512]]
+bf16_nt_8191_575_7167_padded_v1 = [[8191, 575, 7167], [8192, 576, 7168]]
+bf16_nt_4095_6143_4095_padded_v1 = [[4095, 6143, 4095], [4096, 6144, 4096]]
+bf16_nt_64_64_64_static_v1 = [[64, 64, 64], [64, 64, 64]]
+bf16_nt_256_768_1024_static_v1 = [[256, 768, 1024], [256, 768, 1024]]
+bf16_copy_128_512_v1 = { operation = "copy", logical_shape = [128, 512], kernel_shape = [128, 512] }

@@ -12,12 +12,19 @@ candidate="$(realpath "$2")"
 output="$(realpath -m "$4")"
 lean_root="$(realpath "${HEIR_LEAN_ROOT:?Set the verified Lean 4.24.0 toolchain root}")"
 [[ -x "$lean_root/bin/lean" ]] || { echo 'Missing Lean toolchain.' >&2; exit 2; }
-primus_root="$(realpath "${HEIR_PRIMUS_ROOT:?Set the Primus source root}")"
-megatron_root="$(realpath "${HEIR_MEGATRON_ROOT:?Set the pinned Megatron source root}")"
-[[ -f "$primus_root/primus/__init__.py" && -f "$megatron_root/megatron/core/__init__.py" ]]
-megatron_rev="$(git -C "$megatron_root" rev-parse HEAD)"
-[[ "$megatron_rev" == d3528a21301db2d12e92912b3ec025dc8a2ed4d6 ]]
-git -C "$megatron_root" diff --quiet HEAD -- megatron
+module_gates="${HEIR_MODULE_GATES-0}"
+[[ "$module_gates" == 0 || "$module_gates" == 1 ]] || { echo 'HEIR_MODULE_GATES must be 0 or 1.' >&2; exit 2; }
+integration_pythonpath=""
+megatron_rev=""
+if [[ "$module_gates" == 1 ]]; then
+  primus_root="$(realpath "${HEIR_PRIMUS_ROOT:?Set the Primus source root}")"
+  megatron_root="$(realpath "${HEIR_MEGATRON_ROOT:?Set the pinned Megatron source root}")"
+  [[ -f "$primus_root/primus/__init__.py" && -f "$megatron_root/megatron/core/__init__.py" ]]
+  megatron_rev="$(git -C "$megatron_root" rev-parse HEAD)"
+  [[ "$megatron_rev" == d3528a21301db2d12e92912b3ec025dc8a2ed4d6 ]]
+  git -C "$megatron_root" diff --quiet HEAD -- megatron
+  integration_pythonpath="$primus_root:$megatron_root"
+fi
 for evidence in "$output" "$output.allocation.log" "$output.nodes.log" "$output.image.json" "$output.gpu-preflight.log" "$output.gpu-use.csv"; do
   [[ ! -e "$evidence" ]] || { echo "Refusing to overwrite $evidence" >&2; exit 2; }
 done
@@ -79,8 +86,10 @@ runtime_dir="$(mktemp -d "$outdir/.heir-XXXXXX")"
 name="heir-${HEIR_JOB_ID}-${runtime_dir##*-}"
 cidfile="$runtime_dir/container.cid"
 trap 'if [[ -s "$cidfile" ]]; then read -r cid < "$cidfile" || true; [[ "$cid" =~ ^[a-f0-9]{64}$ ]] && docker rm -f "$cid" >/dev/null 2>&1 || true; fi' EXIT
-mounts=(-v "$root:$root:ro" -v "$outdir:$outdir:rw" -v "$lean_root:$lean_root:ro" \
-  -v "$primus_root:$primus_root:ro" -v "$megatron_root:$megatron_root:ro")
+mounts=(-v "$root:$root:ro" -v "$outdir:$outdir:rw" -v "$lean_root:$lean_root:ro")
+if [[ "$module_gates" == 1 ]]; then
+  mounts+=(-v "$primus_root:$primus_root:ro" -v "$megatron_root:$megatron_root:ro")
+fi
 [[ "$candidate" == "$root" ]] || mounts+=(-v "$candidate:$candidate:ro")
 run_root=""
 if [[ -n "${EVOX_RUN_ROOT:-}" ]]; then
@@ -103,7 +112,7 @@ timeout --signal=TERM --kill-after=20s 900 docker run --rm --name "$name" --cidf
   -e "HOME=$runtime_dir/home" -e "USER=$(id -un)" -e "LOGNAME=$(id -un)" -e PYTHONDONTWRITEBYTECODE=1 \
   -e "HIP_VISIBLE_DEVICES=$HEIR_GPU" -e "HEIR_NODE=$HEIR_NODE" \
   -e "HEIR_CONTRACT=${HEIR_CONTRACT:-bf16_nt_128_512_512_v0}" -e "HEIR_LEAN_ROOT=$lean_root" \
-  -e "PYTHONPATH=$primus_root:$megatron_root" -e "HEIR_MEGATRON_REV=$megatron_rev" -e MAX_JOBS=2 \
+  -e "HEIR_MODULE_GATES=$module_gates" -e "PYTHONPATH=$integration_pythonpath" -e "HEIR_MEGATRON_REV=$megatron_rev" -e MAX_JOBS=2 \
   -e "HEIR_ALLOCATION_ID=$HEIR_JOB_ID" -e "HEIR_IMAGE_ID=$image_id" -e "EVOX_RUN_ROOT=$run_root" \
   "${mounts[@]}" -w "$root/tasks/gfx950_gemm" --entrypoint python3 "$image_id" \
   "$root/tasks/gfx950_gemm/judge.py" --candidate "$candidate" --output "$output"

@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 6,
   "column_tiles": 1,
   "contract": "bf16_nt_128_512_512_v0",
   "target": "gfx950",
@@ -10,24 +10,20 @@
   "operand": {"register_class": "vgpr", "words": 4, "packing": "bf16_lohi"},
   "accumulator": {"register_class": "vgpr", "words": 4, "dtype": "f32", "init_bits": 0},
   "mfma": {"opcode": "v_mfma_f32_16x16x32_bf16", "controls": [0, 0, 0]},
-  "maps": {
-    "a_row": "t // 4", "a_k": "8 * (t % 4)",
-    "b_row": "l // 4", "b_k": "8 * (l % 4)",
-    "a_copy": "2 * ((t // 4) * 32 + 8 * (t % 4))",
-    "b_copy": "2 * ((l // 4) * 32 + 8 * (l % 4))",
-    "a_read": "2 * ((16 * w + l % 16) * 32 + 8 * (l // 16))",
-    "b_read": "2 * ((l % 16) * 32 + 8 * (l // 16))",
-    "c_row": "16 * w + 4 * (l // 16) + j", "c_col": "l % 16"
-  },
   "loop": {
     "iterations": 16, "partitions": 2, "carry": "acc", "read_generation": "q",
     "body": [
-      {"id": "ga", "op": "load_a"}, {"id": "gb", "op": "load_b"},
-      {"id": "wv", "op": "wait_vmem"},
-      {"id": "sa", "op": "store_a"}, {"id": "sb", "op": "store_b"},
-      {"id": "ws", "op": "wait_lds"}, {"id": "publish", "op": "barrier_publish"},
-      {"id": "ra", "op": "read_a"}, {"id": "rb", "op": "read_b"},
-      {"id": "wr", "op": "wait_lds"}, {"id": "mma", "op": "mfma"},
+      {"id": "ga", "op": "load", "buffer": "A", "result": "av", "row": "t // 4", "k": "8 * (t % 4)", "waves": [0, 1]},
+      {"id": "gb", "op": "load", "buffer": "W", "result": "bv", "row": "l // 4", "k": "8 * (l % 4)", "waves": [0]},
+      {"id": "wv", "op": "wait", "counter": "vmem"},
+      {"id": "sa", "op": "store", "slot": "A", "value": "av", "offset": "2 * ((t // 4) * 32 + 8 * (t % 4))", "waves": [0, 1]},
+      {"id": "sb", "op": "store", "slot": "B", "value": "bv", "offset": "2 * ((l // 4) * 32 + 8 * (l % 4))", "waves": [0]},
+      {"id": "ws", "op": "wait", "counter": "lds"},
+      {"id": "publish", "op": "barrier_publish"},
+      {"id": "ra", "op": "read", "slot": "A", "result": "af", "offset": "2 * ((16 * w + l % 16) * 32 + 8 * (l // 16))"},
+      {"id": "rb", "op": "read", "slot": "B", "result": "bf", "offset": "2 * ((l % 16) * 32 + 8 * (l // 16))"},
+      {"id": "wr", "op": "wait", "counter": "lds"},
+      {"id": "mma", "op": "mfma", "a": "af", "b": "bf", "c": "acc"},
       {"id": "retire", "op": "barrier_retire"}
     ]
   },

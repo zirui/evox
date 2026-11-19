@@ -1,30 +1,212 @@
+import ast
 import copy
 import hashlib
+import importlib
 import json
 import os
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from heir import check, emit, expression, read_plan
-from judge import audit_axioms, check_baseline, evaluate, ordered_kernels
+from judge import audit_axioms, check_baseline, compare_output, evaluate, missing_isa_features, ordered_kernels
 
 SEED = Path(__file__).with_name("reference_plan.json")
+COPY = {"schema_version": 6, "contract": "bf16_copy_128_512_v1", "target": "gfx950", "wave_size": 64,
+        "block": [128,1,1], "grid": [1,4,1], "loop": {"iterations": 16, "body": [
+            {"id": "gx", "op": "load", "buffer": "X", "result": "v", "row": "t // 4", "k": "8 * (t % 4)", "waves": [0,1]},
+            {"id": "wait", "op": "wait", "counter": "vmem"},
+            {"id": "gy", "op": "global_store", "buffer": "Y", "value": "v", "row": "t // 4", "k": "8 * (t % 4)", "waves": [0,1]}]}}
+COPY_BUFFERS = {"X": {"shape": [128,512], "access": "read"}, "Y": {"shape": [128,512], "access": "write"}}
 
 
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.plan = read_plan(SEED)
+        self.ops = {item["id"]: item for item in self.plan["loop"]["body"]}
+        self.shape = (128, 512, 512)
 
     def reject(self, code):
         with self.assertRaisesRegex(ValueError, code):
-            check(self.plan)
+            check(self.plan, self.shape)
 
-    def remove(self, op, occurrence=0):
-        body = self.plan["loop"]["body"]
-        index = [i for i, item in enumerate(body) if item["op"] == op][occurrence]
-        del body[index]
+    def remove(self, operation_id):
+        self.plan["loop"]["body"].remove(self.ops[operation_id])
+
+    def geometry(self, waves, shape=None, columns=1, partitions=2):
+        self.shape = shape or self.shape
+        m, n, k = self.shape
+        self.plan.update(block=[64*waves, 1, 1], grid=[n//(16*columns), m//(16*waves), 1], column_tiles=columns)
+        self.plan["lds"] = {"A": {"base": 0, "bytes": 1024*waves}, "B": {"base": 1024*waves, "bytes": 1024*columns}}
+        self.plan["loop"].update(iterations=k//32, partitions=partitions)
+        self.ops["ga"]["waves"] = self.ops["sa"]["waves"] = list(range(waves))
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [0]
+
+    def test_wave_geometries(self):
+        for waves, shape, columns, producer in ((1, (128,512,512), 1, 0), (4, (128,512,512), 1, 0),
+                (4, (64,64,64), 1, 0), (4, (8192,576,7168), 4, 0), (4, (128,512,512), 1, 3)):
+            with self.subTest(waves=waves, shape=shape, columns=columns, producer=producer):
+                self.geometry(waves, shape, columns)
+                self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [producer]
+                checked = check(self.plan, shape)
+                self.assertEqual(checked["threads_enumerated"], 64*waves)
+                self.assertEqual(checked["output_owners_per_block"], 256*waves*columns)
+                self.assertEqual(checked["lds_bytes"], 1024*(waves+columns))
+                source = emit(self.plan, shape)
+                self.assertIn(f"__launch_bounds__({64*waves})", source)
+                self.assertIn(f"m0=blockIdx.y*{16*waves}u", source)
+                if waves > 1:
+                    self.assertEqual(source.count(f"if (w == {producer})"), 2*columns)
+
+    def test_unsupported_wave_count(self):
+        for waves in (3, 8):
+            self.plan["block"] = [64*waves, 1, 1]
+            self.reject("unsupported_wave_count")
+
+    def test_m_divisibility_depends_on_geometry(self):
+        shape = (32,16,32)
+        for waves in (1, 2):
+            self.geometry(waves, shape, partitions=1)
+            check(self.plan, shape)
+            emit(self.plan, shape)
+        self.geometry(4, shape, partitions=1)
+        self.reject("unsupported_kernel_shape")
+        with self.assertRaisesRegex(ValueError, "unsupported_kernel_shape"):
+            emit(self.plan, shape)
+
+    def test_inconsistent_block_geometry(self):
+        self.plan["block"] = [256, 1, 1]
+        self.reject("unsupported_contract: grid")
+        for block in ([65,1,1], [0,1,1], [True,1,1], [128,2,1], [128,1], "128"):
+            self.plan["block"] = block
+            self.reject("unsupported_block")
+
+    def test_participation_is_bounded_by_wave_count(self):
+        self.geometry(4)
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [4]
+        self.reject("participation")
+
+    def test_colliding_b_producers_four_waves(self):
+        self.geometry(4)
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [1, 3]
+        self.reject("producer_collision")
+
+    def test_missing_a_producer_wave(self):
+        self.geometry(4)
+        self.ops["ga"]["waves"] = self.ops["sa"]["waves"] = [0, 1, 2]
+        self.reject("publication_not_established")
+
+    def test_four_wave_storage_extent_and_budget(self):
+        self.geometry(4, (8192,576,7168), columns=4)
+        self.plan["lds"]["A"]["bytes"] = 2048
+        self.reject("lds_layout")
+        self.plan["lds"]["A"]["bytes"] = 4096
+        self.plan["lds"]["B"]["base"] += 16
+        self.reject("lds_overlap_or_budget")
+
+    def test_emitter_renders_nonempty_wave_subsets(self):
+        self.geometry(4)
+        checked = check(self.plan, self.shape)
+        # Isolate rendering; incomplete A participation still fails admission.
+        for mask in range(1, 15):
+            subset = [w for w in range(4) if mask & (1 << w)]
+            self.ops["ga"]["waves"] = self.ops["sa"]["waves"] = subset
+            self.reject("publication_not_established")
+            with patch("heir.check", return_value=checked):
+                source = emit(self.plan, self.shape)
+            self.assertIn("if (" + " || ".join(f"w == {w}" for w in subset) + ") av", source)
+
+    def test_isa_smoke_features_follow_operations_and_geometry(self):
+        base = [self.plan["mfma"]["opcode"], "s_waitcnt", "ds_read", "ds_write"]
+        for waves in (1, 2, 4):
+            self.geometry(waves)
+            self.assertEqual(missing_isa_features(self.plan, " ".join(base)), [] if waves == 1 else ["s_barrier"])
+            complete = " ".join(base + ["s_barrier"])
+            self.assertEqual(missing_isa_features(self.plan, complete), [])
+            for word in base:
+                self.assertEqual(missing_isa_features(self.plan, complete.replace(word, "")), [word])
+        for op, word in (("wait", "s_waitcnt"), ("read", "ds_read"), ("store", "ds_write"), ("mfma", base[0])):
+            plan = {"block": [64, 1, 1], "wave_size": 64, "loop": {"body": [{"op": op}]}}
+            self.assertEqual(missing_isa_features(plan, ""), [word])
+        plan["loop"]["body"] = [{"op": "load"}, {"op": "wait"}]
+        self.assertEqual(missing_isa_features(plan, "s_waitcnt"), [])
+
+    def test_ir_barriers_remain_required_at_every_wave_count(self):
+        body = self.plan["loop"]["body"][:]
+        for waves in (1, 2, 4):
+            self.geometry(waves)
+            for event, error in (("publish", "publication_not_established"), ("retire", "loop_end_obligation")):
+                self.plan["loop"]["body"] = [item for item in body if item["id"] != event]
+                self.reject(error)
+            self.plan["loop"]["body"] = body
+
+    def test_copy_uses_shared_load_and_two_buffer_abi(self):
+        result = check(COPY, (128,512), COPY_BUFFERS)
+        self.assertEqual(result["lds_bytes"], 0)
+        self.assertEqual(result["global_stores"], [{"destination": "Y", "source": "X", "elements": 65536, "same_index": True, "first_mismatch": None}])
+        source = emit(COPY, (128,512), COPY_BUFFERS)
+        self.assertIn("void heir_gemm(const uint16_t* X, uint16_t* Y)", source)
+        self.assertIn("*reinterpret_cast<const u4*>(X +", source)
+        self.assertIn("*reinterpret_cast<u4*>(Y +", source)
+        for unwanted in ("smem", "acc0", "heir_mfma", "__syncthreads", "__builtin_amdgcn_mfma"):
+            self.assertNotIn(unwanted, source)
+
+    def test_copy_memory_rejections(self):
+        for code, field, value in (("undefined_value", "value", "missing"), ("global_access_interval", "row", "32"),
+                                   ("producer_collision", "row", "0"), ("output_coverage", "waves", [0])):
+            plan = copy.deepcopy(COPY)
+            plan["loop"]["body"][-1][field] = value
+            if code == "producer_collision":
+                plan["loop"]["body"][-1]["k"] = "0"
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
+                check(plan, (128,512), COPY_BUFFERS)
+        plan = copy.deepcopy(COPY)
+        del plan["loop"]["body"][1]
+        with self.assertRaisesRegex(ValueError, "completion_not_established"):
+            check(plan, (128,512), COPY_BUFFERS)
+
+    def test_shifted_source_is_reported_not_assumed_identity(self):
+        plan = copy.deepcopy(COPY)
+        plan["loop"]["body"][0]["k"] = "8 * ((t + 1) % 4)"
+        effect = check(plan, (128,512), COPY_BUFFERS)["global_stores"][0]
+        self.assertFalse(effect["same_index"])
+        self.assertEqual(effect["first_mismatch"], [0, "X", 8])
+        plan["loop"]["body"][0]["buffer"] = "A"
+        plan["loop"]["body"][-1]["buffer"] = "C"
+        self.assertEqual(check(plan, (128,512,512))["global_stores"][0]["source"], "A")
+
+    def test_copy_has_no_unused_sections_or_input_writes(self):
+        for field in ("lds", "mfma", "operand", "accumulator", "output", "column_tiles"):
+            plan = {**copy.deepcopy(COPY), field: {}}
+            with self.assertRaisesRegex(ValueError, "schema"):
+                check(plan, (128,512), COPY_BUFFERS)
+        plan = copy.deepcopy(COPY)
+        plan["loop"]["body"][-1]["buffer"] = "X"
+        with self.assertRaisesRegex(ValueError, "buffer_access"):
+            check(plan, (128,512), COPY_BUFFERS)
+        self.assertEqual(missing_isa_features(COPY, "global_store s_waitcnt"), [])
+        self.assertEqual(missing_isa_features(COPY, "s_waitcnt"), ["global_store"])
+
+    def test_copy_comparison_preserves_every_bf16_bit_pattern(self):
+        import torch
+        reference = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+        compare_output(torch, reference.clone(), reference, "copy")
+        for index, value in ((0, -32768), (0x7fc1, 0x7fc2)):
+            actual = reference.clone()
+            actual.view(torch.int16)[index] = value
+            with self.assertRaisesRegex(AssertionError, "copy output bits differ"):
+                compare_output(torch, actual, reference, "copy")
+
+    def test_transfer_events_are_opt_in_and_keep_metadata_checks(self):
+        events = [{"cat": "kernel", "ph": "X", "name": "heir", "ts": 2, "dur": 1},
+                  {"cat": "gpu_memcpy", "ph": "X", "name": "DtoD", "ts": 1, "dur": 1}]
+        self.assertEqual([x["name"] for x in ordered_kernels(events)], ["heir"])
+        self.assertEqual([x["name"] for x in ordered_kernels(events, ("kernel", "gpu_memcpy"))], ["DtoD", "heir"])
+        events[1]["dur"] = 0
+        with self.assertRaisesRegex(RuntimeError, "invalid GPU kernel event"):
+            ordered_kernels(events, ("kernel", "gpu_memcpy"))
 
     def test_trace_serialization_order_is_not_execution_order(self):
         names = ["fill", "fill", "copy", "copy", "heir", "copy"]
@@ -73,8 +255,29 @@ class PlanTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "incomplete or duplicate"):
                     audit_axioms(log, "Audit", names)
 
+    def test_module_imports_are_guarded(self):
+        tree = ast.parse(SEED.with_name("judge.py").read_text())
+        guard = next(node for node in ast.walk(tree)
+                     if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "module_gates"
+                     and any(isinstance(x, ast.Constant) and x.value == "primus_turbo.pytorch.modules.linear" for x in ast.walk(node)))
+        guarded_imports = {x.args[0].value for x in ast.walk(guard) if isinstance(x, ast.Call)
+                           and isinstance(x.func, ast.Attribute) and x.func.attr == "import_module"}
+        self.assertIn("primus.backends.megatron.core.extensions.primus_turbo", guarded_imports)
+        self.assertEqual(sum(name.startswith("megatron.") for name in guarded_imports), 3)
+        code = compile(ast.Module(body=[guard], type_ignores=[]), "module-guard", "exec")
+        namespace = {"module_gates": False, "importlib": importlib, "result": {"metrics": {"module_gates_ran": False}}}
+        with patch.object(importlib, "import_module", side_effect=RuntimeError("module import reached")) as importer:
+            exec(code, namespace)
+            importer.assert_not_called()
+            self.assertFalse(namespace["result"]["metrics"]["module_gates_ran"])
+            namespace["module_gates"] = True
+            with self.assertRaisesRegex(RuntimeError, "module import reached"):
+                exec(code, namespace)
+            importer.assert_called_once_with("primus_turbo.pytorch.modules.linear")
+            self.assertTrue(namespace["result"]["metrics"]["module_gates_ran"])
+
     def test_seed(self):
-        result = check(self.plan)
+        result = check(self.plan, self.shape)
         self.assertEqual(result["lds_bytes"], 3072)
         self.assertEqual(result["output_owners_per_block"], 512)
         self.assertEqual(result["formal_proof"], "not_implemented")
@@ -82,14 +285,92 @@ class PlanTests(unittest.TestCase):
     def test_safe_reorder(self):
         body = self.plan["loop"]["body"]
         body[3], body[4] = body[4], body[3]
-        check(self.plan)
-        source = emit(self.plan)
+        check(self.plan, self.shape)
+        source = emit(self.plan, self.shape)
         self.assertLess(source.index("// HEIR sb"), source.index("// HEIR sa"))
+
+    def test_rotated_storage_preserves_provenance(self):
+        self.ops["sa"]["offset"] = "16*((t+1)%128)"
+        self.ops["ra"]["offset"] = "16*((4*(16*w+l%16)+l//16+1)%128)"
+        check(self.plan, self.shape)
+        self.assertIn("% 128u", emit(self.plan, self.shape))
+
+    def test_rotating_only_writer_breaks_provenance(self):
+        self.ops["sa"]["offset"] = "16*((t+1)%128)"
+        self.reject("fragment_map_mismatch")
+
+    def test_both_waves_must_read_correct_b_provenance(self):
+        self.ops["rb"]["offset"] = "16*((4*(l%16)+l//16+w)%64)"
+        self.reject("fragment_map_mismatch")
+
+    def test_wave1_produces_b(self):
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [1]
+        check(self.plan, self.shape)
+        source = emit(self.plan, self.shape)
+        self.assertEqual(source.count("if (w == 1)"), 2)
+        self.assertNotIn("if (w == 0)", source)
+
+    def test_colliding_b_producers(self):
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [0, 1]
+        self.reject("producer_collision")
+
+    def test_missing_b_producer(self):
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = []
+        self.reject("publication_not_established")
+
+    def test_undefined_or_forward_value(self):
+        for name in ("missing", "af"):
+            self.ops["sa"]["value"] = name
+            self.reject("undefined_value")
+
+    def test_undefined_slot(self):
+        self.ops["ra"]["slot"] = "missing"
+        self.reject("undefined_slot")
+
+    def test_participation_requires_matching_load(self):
+        self.ops["sb"]["waves"] = [1]
+        self.reject("operand_binding")
+
+    def test_invalid_participation(self):
+        for waves in ([True], [2], [0, 0], [1, 0], "0"):
+            self.ops["gb"]["waves"] = waves
+            self.reject("participation")
+
+    def test_value_names_are_explicit_links(self):
+        source = emit(self.plan, self.shape)
+        for item in self.ops.values():
+            for field in ("value", "result", "a", "b"):
+                if field in item:
+                    item[field] = "renamed_" + item[field]
+        self.assertEqual(emit(self.plan, self.shape), source)
+        self.ops["mma"]["a"] = self.ops["mma"]["b"]
+        self.reject("operand_binding")
+
+    def test_accumulator_operand_is_explicit(self):
+        self.ops["mma"]["c"] = "missing"
+        self.reject("undefined_value")
+        self.ops["mma"]["c"] = "af"
+        self.reject("operand_binding")
+
+    def test_old_schemas_are_rejected(self):
+        for version in (4, 5):
+            self.plan["schema_version"] = version
+            self.reject("unsupported_contract: schema_version")
+
+    def test_legacy_maps_are_rejected(self):
+        self.plan["maps"] = {}
+        self.reject("schema")
+
+    def test_wait_counter_is_explicit(self):
+        self.ops["wv"]["counter"] = "lds"
+        self.reject("completion_not_established")
+        self.ops["wv"]["counter"] = "vmem_3"
+        self.reject("unsupported_counter")
 
     def test_relocated_b_slot(self):
         self.plan["lds"]["B"]["base"] = 2064
-        self.assertEqual(check(self.plan)["lds_bytes"], 3088)
-        self.assertIn("2064u", emit(self.plan))
+        self.assertEqual(check(self.plan, self.shape)["lds_bytes"], 3088)
+        self.assertIn("2064u", emit(self.plan, self.shape))
 
     def test_column_tiles(self):
         for columns in (1, 2, 4):
@@ -97,13 +378,13 @@ class PlanTests(unittest.TestCase):
                 self.plan["column_tiles"] = columns
                 self.plan["grid"][0] = 32//columns
                 self.plan["lds"]["B"]["bytes"] = 1024*columns
-                result = check(self.plan)
+                result = check(self.plan, self.shape)
                 self.assertEqual(result["output_owners_per_block"], 512*columns)
                 self.assertEqual(result["lds_bytes"], 2048+1024*columns)
-                source = emit(self.plan)
+                source = emit(self.plan, self.shape)
                 self.assertEqual(source.count("__builtin_amdgcn_mfma_f32_16x16x32_bf16"), columns+1)
                 self.assertIn(f"acc_bits{columns-1}[j]", source)
-        self.plan["maps"]["b_read"] = "1024"
+        self.ops["rb"]["offset"] = "1024"
         self.reject("lds_access_interval")
 
     def test_column_tiles_require_storage_and_grid(self):
@@ -122,8 +403,9 @@ class PlanTests(unittest.TestCase):
         self.plan["contract"] = "bf16_nt_8192_576_7168_v1"
         self.plan["grid"] = [36, 256, 1]
         self.plan["loop"]["iterations"] = 224
-        self.assertEqual(check(self.plan)["shape"], [8192, 576, 7168])
-        source = emit(self.plan)
+        self.shape = (8192, 576, 7168)
+        self.assertEqual(check(self.plan, self.shape)["shape"], list(self.shape))
+        source = emit(self.plan, self.shape)
         self.assertIn("q<(part+1u)*112u", source)
         self.assertIn("*7168u", source)
         self.assertIn("*576u", source)
@@ -133,8 +415,8 @@ class PlanTests(unittest.TestCase):
     def test_partition_contract(self):
         for parts in (1, 2, 4):
             self.plan["loop"]["partitions"] = parts
-            self.assertEqual(check(self.plan)["partitions"], parts)
-            source = emit(self.plan)
+            self.assertEqual(check(self.plan, self.shape)["partitions"], parts)
+            source = emit(self.plan, self.shape)
             self.assertIn(f"part<{parts}u", source)
             self.assertIn(f"q<(part+1u)*{16//parts}u", source)
             self.assertIn("total0 += acc0", source)
@@ -149,10 +431,12 @@ class PlanTests(unittest.TestCase):
         self.plan["loop"]["partitions"] = 4
         self.plan["column_tiles"] = 4
         self.plan["lds"]["B"]["bytes"] = 4096
-        checked = check(self.plan)
+        binding = tomllib.loads(SEED.with_name("task.toml").read_text())["contracts"][self.plan["contract"]]
+        self.shape = tuple(binding[1])
+        checked = check(self.plan, self.shape)
         self.assertEqual(checked["shape"], [8192, 576, 7168])
-        self.assertEqual(checked["logical_shape"], [8191, 575, 7167])
-        source = emit(self.plan)
+        self.assertEqual(binding[0], [8191, 575, 7167])
+        source = emit(self.plan, self.shape)
         self.assertIn("*7168u", source)
         self.assertIn("*576u", source)
         self.plan["grid"] = [8, 255, 1]
@@ -162,21 +446,42 @@ class PlanTests(unittest.TestCase):
         self.plan["contract"] = "bf16_nt_4096_6144_4096_holdout_v1"
         self.plan["grid"] = [384, 128, 1]
         self.plan["loop"]["iterations"] = 128
-        self.assertEqual(check(self.plan)["shape"], [4096, 6144, 4096])
+        self.shape = (4096, 6144, 4096)
+        self.assertEqual(check(self.plan, self.shape)["shape"], list(self.shape))
         self.plan["column_tiles"] = 4
         self.plan["grid"][0] = 96
         self.plan["lds"]["B"]["bytes"] = 4096
-        self.assertEqual(check(self.plan)["output_owners_per_block"], 2048)
+        self.assertEqual(check(self.plan, self.shape)["output_owners_per_block"], 2048)
 
     def test_projection_requires_matching_bindings(self):
         self.plan["contract"] = "bf16_nt_8192_576_7168_v1"
+        self.shape = (8192, 576, 7168)
         self.reject("unsupported_contract")
         self.plan["grid"] = [36, 256, 1]
         self.reject("loop_carry")
 
-    def test_unsupported_shape(self):
-        self.plan["contract"] = "bf16_nt_129_576_7167_v1"
-        self.reject("unsupported_contract")
+    def test_unaligned_shape(self):
+        self.shape = (129, 576, 7167)
+        self.reject("unsupported_kernel_shape")
+
+    def test_unseen_shapes_and_opaque_task_names(self):
+        for shape in ((32,16,32), (64,64,64), (256,768,1024)):
+            m, n, k = shape
+            plan = copy.deepcopy(self.plan)
+            plan.update(contract="operator-owned-name", grid=[n//16,m//32,1])
+            plan["loop"].update(iterations=k//32, partitions=1)
+            self.assertEqual(check(plan, shape)["shape"], list(shape))
+            source = emit(plan, shape)
+            plan["contract"] = "another-opaque-name"
+            self.assertEqual(source, emit(plan, shape))
+
+    def test_shape_validation_is_not_case_membership(self):
+        for shape in ((0,512,512), (32,0,32), (32,16,0), (33,16,32), (32,17,32),
+                      (32,16,33), (True,512,512), (32.0,16,32), (32,16)):
+            with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, "unsupported_kernel_shape"):
+                check(self.plan, shape)
+        with self.assertRaisesRegex(ValueError, "integer_range"):
+            check(self.plan, (2**32,512,512))
 
     def test_target(self):
         self.plan["target"] = "gfx942"
@@ -203,35 +508,35 @@ class PlanTests(unittest.TestCase):
         self.reject("lds_overlap")
 
     def test_double_base(self):
-        self.plan["maps"]["b_read"] = "2048 + 2 * ((l % 16) * 32 + 8 * (l // 16))"
+        self.ops["rb"]["offset"] = "2048 + 2 * ((l % 16) * 32 + 8 * (l // 16))"
         self.reject("lds_access_interval")
 
     def test_global_vector_end(self):
-        self.plan["maps"]["a_k"] = "32"
+        self.ops["ga"]["k"] = "32"
         self.reject("global_access_interval")
 
     def test_lds_alignment(self):
-        self.plan["maps"]["a_copy"] = "2"
+        self.ops["sa"]["offset"] = "2"
         self.reject("lds_access_interval")
 
     def test_missing_vmem_wait(self):
-        self.remove("wait_vmem")
+        self.remove("wv")
         self.reject("completion_not_established")
 
     def test_missing_store_wait(self):
-        self.remove("wait_lds", 0)
+        self.remove("ws")
         self.reject("publication_not_established")
 
     def test_missing_read_wait(self):
-        self.remove("wait_lds", 1)
+        self.remove("wr")
         self.reject("completion_not_established")
 
     def test_missing_publication(self):
-        self.remove("barrier_publish")
+        self.remove("publish")
         self.reject("publication_not_established")
 
     def test_missing_retirement(self):
-        self.remove("barrier_retire")
+        self.remove("retire")
         self.reject("loop_end_obligation")
 
     def test_stale_generation(self):
@@ -239,16 +544,16 @@ class PlanTests(unittest.TestCase):
         self.reject("stale_generation")
 
     def test_producer_is_not_fragment(self):
-        self.plan["maps"]["a_read"] = self.plan["maps"]["a_copy"]
+        self.ops["ra"]["offset"] = self.ops["sa"]["offset"]
         self.reject("fragment_map_mismatch")
 
     def test_duplicate_producer(self):
-        self.plan["maps"]["a_copy"] = "0"
+        self.ops["sa"]["offset"] = "0"
         self.reject("producer_collision")
 
-    def test_output_owner(self):
-        self.plan["maps"]["c_row"] = "0"
-        self.reject("output_owner_mismatch")
+    def test_output_owner_is_not_a_plan_choice(self):
+        self.plan["output"]["c_row"] = "0"
+        self.reject("unsupported_contract: output")
 
     def test_loop_carry(self):
         self.plan["loop"]["carry"] = "zero"
@@ -260,7 +565,7 @@ class PlanTests(unittest.TestCase):
                 plan = copy.deepcopy(self.plan)
                 plan["loop"]["body"][2]["op"] = op
                 with self.assertRaisesRegex(ValueError, "unsupported_operation"):
-                    check(plan)
+                    check(plan, self.shape)
 
     def test_expression_language(self):
         for text in ("__import__('os')", "t.__class__", "[t][0]", "t / 4", "t // 0", "2 ** 32", "True", "-1", "t << 1"):
@@ -268,7 +573,7 @@ class PlanTests(unittest.TestCase):
                 expression(text)
 
     def test_integer_overflow(self):
-        self.plan["maps"]["a_k"] = "65536 * 65536"
+        self.ops["ga"]["k"] = "65536 * 65536"
         self.reject("integer_range")
 
     def test_duplicate_json_key(self):
@@ -279,13 +584,13 @@ class PlanTests(unittest.TestCase):
                 read_plan(path)
 
     def test_wait_uses_register_dependencies(self):
-        source = emit(self.plan)
+        source = emit(self.plan, self.shape)
         self.assertIn('"s_waitcnt lgkmcnt(0)" : "+v"(af), "+v"(bf0)', source)
         self.assertIn('"ds_read_b128 %0, %1" : "=&v"(af)', source)
         self.assertIn('"ds_write_b128 %0, %1"', source)
 
     def test_emitter_contains_specific_instruction(self):
-        source = emit(self.plan)
+        source = emit(self.plan, self.shape)
         self.assertIn("__builtin_amdgcn_mfma_f32_16x16x32_bf16", source)
         self.assertIn("smem[768]", source)
         self.assertIn("__builtin_bit_cast(b8, af)", source)
@@ -309,7 +614,7 @@ class CampaignTests(unittest.TestCase):
         self.records = {
             "environment.json": {"contract": "frozen", "image_id": "image", "node": "node", "visible_devices": "0",
                 "integration_pythonpath": "sources", "trusted_source_sha256": {"judge.py": "frozen"},
-                "allow_tf32": False, "plan_sha256": "baseline-plan"},
+                "allow_tf32": False, "plan_sha256": "baseline-plan", "module_gates": False},
             "layout-proof.json": {"lean_root": "lean-root", "lean_binary_sha256": "lean-binary"},
             "primus-integration.json": {"megatron_revision": "revision", "source_sha256": {
                 str(self.dependency): hashlib.sha256(self.dependency.read_bytes()).hexdigest()}},
@@ -347,7 +652,7 @@ class CampaignTests(unittest.TestCase):
             check_baseline(out, "primus-integration.json", {"megatron_revision": "revision"})
 
     def test_identity_drift_and_missing_fields_are_rejected(self):
-        for key in ("contract", "image_id", "node", "visible_devices", "integration_pythonpath", "trusted_source_sha256"):
+        for key in ("contract", "image_id", "node", "visible_devices", "integration_pythonpath", "trusted_source_sha256", "module_gates"):
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "changed"):
                 check_baseline(self.out, "environment.json", {key: "changed"})
         for key in ("lean_root", "lean_binary_sha256"):
@@ -391,6 +696,84 @@ class CampaignTests(unittest.TestCase):
         self.dependency.write_text("changed dependency\n")
         with self.assertRaisesRegex(RuntimeError, "dependency changed"):
             check_baseline(self.out, "primus-integration.json", {"megatron_revision": "revision"})
+
+    def test_copy_contract_semantics_precede_unit_tests(self):
+        candidate = self.root/"candidate"
+        seed = candidate/"tasks/gfx950_gemm/bf16_nt_seed.json"
+        seed.parent.mkdir(parents=True)
+        shifted = copy.deepcopy(COPY)
+        shifted["loop"]["body"][0]["k"] = "8 * ((t + 1) % 4)"
+        gemm = read_plan(SEED)
+        gemm["contract"] = COPY["contract"]
+        forwarding = copy.deepcopy(COPY)
+        forwarding["contract"] = "bf16_nt_128_512_512_v0"
+        forwarding["loop"]["body"][0]["buffer"] = "A"
+        forwarding["loop"]["body"][-1]["buffer"] = "C"
+        for label, plan, code, switch in (("shift", shifted, "provenance mismatch", "0"),
+                ("gemm", gemm, "operation form mismatch", "0"), ("forward", forwarding, "operation form mismatch", "0"),
+                ("modules", COPY, "module gates not applicable", "1")):
+            seed.write_text(json.dumps(plan))
+            with patch.dict(os.environ, {"HEIR_CONTRACT": plan["contract"], "HEIR_MODULE_GATES": switch}, clear=True), patch("judge.command") as command:
+                result = evaluate(candidate, self.out/label)
+            command.assert_not_called()
+            self.assertEqual(result["status"], "invalid")
+            self.assertEqual(result["checks"], [])
+            self.assertIn(code, result["summary"])
+        seed.write_text(json.dumps(COPY))
+        with patch.dict(os.environ, {"HEIR_CONTRACT": COPY["contract"]}, clear=True), \
+                patch("judge.command", side_effect=RuntimeError("stop after static")), patch("judge.importlib.import_module") as imports:
+            result = evaluate(candidate, self.out/"positive")
+        imports.assert_not_called()
+        self.assertEqual(len(result["checks"]), 1)
+        self.assertEqual(len(result["metrics"]["not_applicable"]), 3)
+        self.assertFalse(result["metrics"]["module_gates_ran"])
+
+    def test_module_gate_mode_and_baseline_records(self):
+        candidate = self.root/"candidate"
+        seed = candidate/"tasks/gfx950_gemm/bf16_nt_seed.json"
+        seed.parent.mkdir(parents=True)
+        seed.write_bytes(SEED.read_bytes())
+        for label, environment, enabled in (("default", {}, False), ("off", {"HEIR_MODULE_GATES": "0"}, False),
+                                            ("on", {"HEIR_MODULE_GATES": "1"}, True)):
+            with patch.dict(os.environ, environment, clear=True), patch("judge.check_baseline") as baseline, \
+                    patch("judge.check", side_effect=ValueError("stop before unit tests")):
+                result = evaluate(candidate, self.out/label)
+            self.assertEqual(result["summary"], "stop before unit tests")
+            self.assertIs(baseline.call_args_list[0].args[2]["module_gates"], enabled)
+            self.assertEqual([call.args[1] for call in baseline.call_args_list],
+                             ["environment.json"] + (["primus-integration.json"] if enabled else []))
+            self.assertFalse(result["metrics"]["module_gates_ran"])
+        with patch.dict(os.environ, {"HEIR_MODULE_GATES": "yes"}, clear=True), patch("judge.check_baseline") as baseline:
+            result = evaluate(candidate, self.out/"invalid")
+        baseline.assert_not_called()
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("HEIR_MODULE_GATES must be 0 or 1", result["summary"])
+
+    def test_candidate_cannot_change_the_logical_task(self):
+        candidate = self.root/"candidate"
+        seed = candidate/"tasks/gfx950_gemm/bf16_nt_seed.json"
+        seed.parent.mkdir(parents=True)
+        plan = read_plan(SEED)
+        plan["contract"] = "not-the-operator-task"
+        seed.write_text(json.dumps(plan))
+        with patch.dict(os.environ, {}, clear=True), patch("judge.command") as command:
+            result = evaluate(candidate, self.out)
+        command.assert_not_called()
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("cannot choose the evaluation workload", result["summary"])
+
+    def test_physical_shape_binding_precedes_compilation(self):
+        candidate = self.root/"candidate"
+        seed = candidate/"tasks/gfx950_gemm/bf16_nt_seed.json"
+        seed.parent.mkdir(parents=True)
+        plan = read_plan(SEED)
+        plan["grid"][0] = 1
+        seed.write_text(json.dumps(plan))
+        with patch.dict(os.environ, {}, clear=True), patch("judge.command") as command:
+            result = evaluate(candidate, self.out)
+        command.assert_not_called()
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("unsupported_contract: grid", result["summary"])
 
     def test_evaluation_stops_before_compilation_on_identity_drift(self):
         candidate = self.root/"candidate"

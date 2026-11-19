@@ -8,20 +8,9 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
-CONTRACT = "bf16_nt_128_512_512_v0"
-# Each frozen task binds its logical problem separately from the aligned kernel.
-CONTRACTS = {
-    CONTRACT: ((128, 512, 512), (128, 512, 512)),
-    "bf16_nt_8192_576_7168_v1": ((8192, 576, 7168), (8192, 576, 7168)),
-    "bf16_nt_4096_6144_4096_holdout_v1": ((4096, 6144, 4096), (4096, 6144, 4096)),
-    "bf16_nt_127_511_511_padded_v1": ((127, 511, 511), (128, 512, 512)),
-    "bf16_nt_127_129_127_padded_v1": ((127, 129, 127), (128, 512, 512)),
-    "bf16_nt_8191_575_7167_padded_v1": ((8191, 575, 7167), (8192, 576, 7168)),
-    "bf16_nt_4095_6143_4095_padded_v1": ((4095, 6143, 4095), (4096, 6144, 4096)),
-}
 OPCODE = "v_mfma_f32_16x16x32_bf16"
-MAPS = {"a_row", "a_k", "b_row", "b_k", "a_copy", "b_copy", "a_read", "b_read", "c_row", "c_col"}
-OPS = {"load_a", "load_b", "wait_vmem", "store_a", "store_b", "wait_lds", "barrier_publish", "read_a", "read_b", "mfma", "barrier_retire"}
+TARGET = {"a_row": "16 * w + l % 16", "b_row": "l % 16", "k": "8 * (l // 16)",
+          "c_row": "16 * w + 4 * (l // 16) + j", "c_col": "l % 16"}
 ARITH = {ast.Add: (operator.add, "+"), ast.Sub: (operator.sub, "-"), ast.Mult: (operator.mul, "*"), ast.FloorDiv: (operator.floordiv, "/"), ast.Mod: (operator.mod, "%")}
 
 
@@ -86,211 +75,293 @@ def read_plan(path):
     return json.loads(Path(path).read_text(), object_pairs_hook=unique)
 
 
-def check(plan):
-    keys(plan, {"schema_version", "contract", "target", "wave_size", "column_tiles", "block", "grid", "lds", "operand", "accumulator", "mfma", "maps", "loop", "output"}, "plan")
-    require(type(plan["contract"]) is str and plan["contract"] in CONTRACTS, "unsupported_contract", "shape")
-    logical_shape, (M, N, K) = CONTRACTS[plan["contract"]]
-    require(all(0 < x <= y for x, y in zip(logical_shape, (M,N,K))), "unsupported_contract", "logical/kernel shape")
-    columns = plan["column_tiles"]
-    require(type(columns) is int and columns in (1, 2, 4) and N % (16*columns) == 0, "unsupported_column_tiles", str(columns))
-    require(2 * max(M*K, N*K, M*N) < 2**32, "integer_range", "global byte extent")
-    # JSON's distinct bool/number types must not compare equal in a frozen contract.
-    expected = {
-        "schema_version": 3, "contract": plan["contract"], "target": "gfx950", "wave_size": 64,
-        "block": [128, 1, 1], "grid": [N//(16*columns), M//32, 1],
-        "operand": {"register_class": "vgpr", "words": 4, "packing": "bf16_lohi"},
-        "accumulator": {"register_class": "vgpr", "words": 4, "dtype": "f32", "init_bits": 0},
-        "mfma": {"opcode": OPCODE, "controls": [0, 0, 0]},
-        "output": {"dtype": "bf16", "rounding": "rne", "mode": "overwrite"},
-    }
+def check(plan, kernel_shape, buffers=None):
+    require(type(plan) is dict and type(plan.get("loop")) is dict, "schema", "plan/loop")
+    loop = plan["loop"]
+    require(type(loop.get("body")) is list and 1 <= len(loop["body"]) <= 32, "schema", "body")
+    require(all(type(x) is dict and type(x.get("op")) is str for x in loop["body"]), "schema", "operation")
+    ops = {x["op"] for x in loop["body"]}
+    mma_fields = {"column_tiles", "operand", "accumulator", "mfma", "output"} if "mfma" in ops else set()
+    keys(plan, {"schema_version", "contract", "target", "wave_size", "block", "grid", "loop"} | mma_fields | ({"lds"} if ops & {"store", "read"} else set()), "plan")
+    require(type(plan["contract"]) is str and bool(plan["contract"]), "schema", "contract identity")
+    require(type(kernel_shape) in (list, tuple) and len(kernel_shape) in (2, 3) and all(type(x) is int and x > 0 for x in kernel_shape), "unsupported_kernel_shape", "positive integer dimensions")
+    if buffers is None:
+        require(len(kernel_shape) == 3, "unsupported_kernel_shape", "allocation bindings required")
+        M, N, K = kernel_shape
+        buffers = {"A": {"shape": [M,K], "access": "read"}, "W": {"shape": [N,K], "access": "read"}, "C": {"shape": [M,N], "access": "write"}}
+    for name, desc in buffers.items():
+        keys(desc, {"shape", "access"}, "buffer")
+        require(name.isidentifier() and desc["access"] in ("read", "write") and len(desc["shape"]) == 2 and all(type(x) is int and x > 0 for x in desc["shape"]), "schema", "buffer binding")
+        require(2*desc["shape"][0]*desc["shape"][1] < 2**32, "integer_range", "global byte extent")
+    M, K = next(desc["shape"] for desc in buffers.values() if desc["access"] == "read")
+    block = plan["block"]
+    require(type(block) is list and len(block) == 3 and all(type(x) is int for x in block)
+            and block[1:] == [1, 1] and block[0] > 0 and block[0] % 64 == 0, "unsupported_block", str(block))
+    threads = block[0]
+    wave_count = threads//64
+    rows, a_bytes = 16*wave_count, 1024*wave_count
+    require(wave_count in (1, 2, 4), "unsupported_wave_count", str(wave_count))
+    columns = plan.get("column_tiles", 1)
+    require(type(columns) is int and columns in (1, 2, 4), "unsupported_column_tiles", str(columns))
+    require(M % rows == 0 and K % 32 == 0, "unsupported_kernel_shape", "complete tiles")
+    expected = {"schema_version": 6, "target": "gfx950", "wave_size": 64, "grid": [1, M//rows, 1]}
+    if "mfma" in ops:
+        N = buffers["C"]["shape"][1]
+        require(N % (16*columns) == 0, "unsupported_kernel_shape", "complete tiles")
+        expected.update(grid=[N//(16*columns), M//rows, 1], operand={"register_class": "vgpr", "words": 4, "packing": "bf16_lohi"},
+            accumulator={"register_class": "vgpr", "words": 4, "dtype": "f32", "init_bits": 0},
+            mfma={"opcode": OPCODE, "controls": [0, 0, 0]}, output={"dtype": "bf16", "rounding": "rne", "mode": "overwrite"})
     for key, value in expected.items():
         require(json.dumps(plan[key], sort_keys=True) == json.dumps(value, sort_keys=True), "unsupported_contract", key)
-    keys(plan["lds"], {"A", "B"}, "LDS slots")
+    lds = plan.get("lds", {})
+    keys(lds, {"A", "B"} if lds else set(), "LDS slots")
     occupied = set()
-    for slot, extent in (("A", 2048), ("B", 1024*columns)):
-        desc = plan["lds"][slot]
+    for slot, desc in lds.items():
+        extent = a_bytes if slot == "A" else 1024*columns
         keys(desc, {"base", "bytes"}, slot)
         require(type(desc["base"]) is int and type(desc["bytes"]) is int, "schema", "LDS integers")
         require(desc["bytes"] == extent and desc["base"] >= 0 and desc["base"] % 16 == 0, "lds_layout", slot)
         addresses = set(range(desc["base"], desc["base"] + extent))
         require(desc["base"] + extent <= 8192 and not occupied.intersection(addresses), "lds_overlap_or_budget", slot)
         occupied.update(addresses)
-    keys(plan["maps"], MAPS, "maps")
-    parsed = {key: expression(text) for key, text in plan["maps"].items()}
-    # Local maps are independent of grid origin and iteration. Global addresses
-    # compose these bounded coordinates with the frozen strides and K step.
-    for name, node in parsed.items():
-        names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
-        require("q" not in names and (name.startswith("c_") or "j" not in names), "expression", name)
-    loop = plan["loop"]
-    keys(loop, {"iterations", "partitions", "carry", "read_generation", "body"}, "loop")
-    require(type(loop["iterations"]) is int and loop["iterations"] == K//32 and loop["carry"] == "acc", "loop_carry", "fixed contraction")
-    parts = loop["partitions"]
+    keys(loop, {"iterations", "body"} | ({"carry", "partitions"} if "mfma" in ops else set()) | ({"read_generation"} if "read" in ops else set()), "loop")
+    require(type(loop["iterations"]) is int and loop["iterations"] == K//32 and loop.get("carry") == ("acc" if "mfma" in ops else None), "loop_carry", "fixed K steps")
+    parts = loop.get("partitions", 1)
     require(type(parts) is int and parts in (1, 2, 4) and (K//32) % parts == 0, "unsupported_partitions", str(parts))
-    generation = expression(loop["read_generation"])
-    require(type(loop["body"]) is list and 1 <= len(loop["body"]) <= 32, "schema", "body")
-    ids = set()
-    counts = Counter()
+    generation = expression(loop["read_generation"]) if "read" in ops else None
+    fields = {"load": {"buffer", "result", "row", "k", "waves"}, "store": {"slot", "value", "offset", "waves"},
+              "read": {"slot", "result", "offset"}, "wait": {"counter"}, "mfma": {"a", "b", "c"},
+              "global_store": {"buffer", "value", "row", "k", "waves"}, "barrier_publish": set(), "barrier_retire": set()}
+    ids, values, counts, lanes = set(), ({"acc": {"op": "accumulator"}} if "mfma" in ops else {}), Counter(), {}
     for item in loop["body"]:
-        keys(item, {"id", "op"}, "operation")
+        op = item["op"]
+        require(op in fields, "unsupported_operation", op)
+        keys(item, {"id", "op"} | fields[op], "operation")
         require(type(item["id"]) is str and item["id"].isidentifier() and item["id"] not in ids, "schema", "operation id")
-        require(type(item["op"]) is str and item["op"] in OPS, "unsupported_operation", str(item["op"]))
         ids.add(item["id"])
-        counts[item["op"]] += 1
-    for op in {"load_a", "load_b", "store_a", "store_b", "read_a", "read_b", "mfma"}:
-        require(counts[op] == 1, "operation_count", op)
-    require(counts["barrier_publish"] <= 1 and counts["barrier_retire"] <= 1, "barrier_epoch", "duplicates")
-
-    lanes = []
-    owners = set()
-    for t in range(128):
-        env = {"t": t, "w": t // 64, "l": t % 64, "j": 0, "q": 0}
-        maps = {name: evaluate(node, env) for name, node in parsed.items() if not name.startswith("c_")}
-        for prefix, rows in (("a", 32), ("b", 16)):
-            if prefix == "a" or env["w"] == 0:
-                require(maps[prefix + "_row"] < rows and maps[prefix + "_k"] + 8 <= 32 and maps[prefix + "_k"] % 8 == 0, "global_access_interval", f"{prefix}, t={t}")
-            for suffix in ("copy", "read"):
-                offset = maps[prefix + "_" + suffix]
-                require(offset % 16 == 0 and offset + 16 <= (2048 if prefix == "a" else 1024), "lds_access_interval", f"{prefix}_{suffix}, t={t}, [{offset},{offset+16})")
-        for j in range(4):
-            env["j"] = j
-            owner = (evaluate(parsed["c_row"], env), evaluate(parsed["c_col"], env))
-            wanted = (16 * env["w"] + 4 * (env["l"] // 16) + j, env["l"] % 16)
-            require(owner == wanted, "output_owner_mismatch", f"t={t}, j={j}: {owner} != {wanted}")
-            for column in range(columns):
-                expanded = (owner[0], owner[1] + 16*column)
-                require(expanded not in owners, "output_collision", str(expanded))
-                owners.add(expanded)
-        lanes.append(maps)
-    require(len(owners) == 512*columns, "output_coverage", str(len(owners)))
-
-    memory = {"A": {}, "B": {}}
-    retired = True
-    # Check each disjoint B/output fragment against the shared, immutable A fragment.
+        for field in ("value", "a", "b", "c"):
+            if field in item:
+                require(type(item[field]) is str and item[field] in values, "undefined_value", item["id"])
+        if "slot" in item:
+            require(type(item["slot"]) is str and item["slot"] in lds, "undefined_slot", item["id"])
+        if "waves" in item:
+            waves = item["waves"]
+            require(type(waves) is list and all(type(w) is int and 0 <= w < wave_count for w in waves) and waves == sorted(set(waves)), "participation", item["id"])
+        if "buffer" in item:
+            require(type(item["buffer"]) is str and item["buffer"] in buffers, "undefined_buffer", item["id"])
+            require(buffers[item["buffer"]]["access"] == ("read" if op == "load" else "write"), "buffer_access", item["id"])
+        if op == "store":
+            source = values[item["value"]]
+            require(source["op"] == "load" and source["buffer"] == ("A" if item["slot"] == "A" else "W")
+                    and source["waves"] == item["waves"], "operand_binding", item["id"])
+        if op == "global_store":
+            source = values[item["value"]]
+            require(source["op"] in ("load", "read") and set(item["waves"]) <= set(source.get("waves", range(wave_count))), "operand_binding", item["id"])
+        if op == "mfma":
+            require(item["c"] == loop["carry"] and all(values[item[arg]]["op"] == "read" and values[item[arg]]["slot"] == slot
+                    for arg, slot in (("a", "A"), ("b", "B"))), "operand_binding", item["id"])
+        if op == "wait":
+            require(item["counter"] in ("vmem", "lds"), "unsupported_counter", item["id"])
+        if "result" in item:
+            require(type(item["result"]) is str and item["result"].isidentifier() and item["result"] not in values, "value_definition", item["id"])
+            values[item["result"]] = item
+        counts[op, item.get("buffer", item.get("slot", ""))] += 1
+    if "mfma" in ops:
+        for op, spaces in (("load", ("A", "W")), ("store", ("A", "B")), ("read", ("A", "B")), ("mfma", ("",))):
+            for space in spaces:
+                require(counts[op, space] == 1, "operation_count", op + space)
+    expanded = set()
+    for item in (x for x in loop["body"] if x["op"] == "mfma"):
+        read = values[item["b"]]
+        store = next(x for x in loop["body"] if x["op"] == "store" and x["slot"] == read["slot"])
+        expanded.update((read["id"], store["id"], values[store["value"]]["id"]))
+    column_buffers = {x["buffer"] for x in loop["body"] if x["op"] == "load" and x["id"] in expanded}
+    for item in loop["body"]:
+        parsed = {field: expression(item[field]) for field in ("row", "k", "offset") if field in item}
+        for node in parsed.values():
+            require(not {x.id for x in ast.walk(node) if isinstance(x, ast.Name)} & {"q", "j"}, "expression", item["id"])
+        lanes[item["id"]] = [{field: evaluate(node, {"t": t, "w": t//64, "l": t%64}) for field, node in parsed.items()} for t in range(threads)]
+        for t, address in enumerate(lanes[item["id"]]):
+            if "buffer" in item and t//64 in item["waves"]:
+                nr, nk = buffers[item["buffer"]]["shape"]
+                extent = 16 if item["id"] in expanded else rows
+                origin = 16*columns*plan["grid"][0]-16 if item["id"] in expanded else rows*(plan["grid"][1]-1)
+                require(address["row"] < extent and origin+address["row"] < nr and address["k"]+8 <= 32 and address["k"]%8 == 0 and nk%8 == 0 and 32*(loop["iterations"]-1)+address["k"]+8 <= nk, "global_access_interval", item["id"])
+            if "offset" in address:
+                require(address["offset"] % 16 == 0 and address["offset"] + 16 <= (a_bytes if item["slot"] == "A" else 1024), "lds_access_interval", item["id"])
+    require(counts["barrier_publish", ""] <= 1 and counts["barrier_retire", ""] <= 1, "barrier_epoch", "duplicates")
+    readers = [item for item in loop["body"] if item["op"] == "read"]
+    memory, retired = {slot: {} for slot in lds}, True
+    written = {name: {} for name, desc in buffers.items() if desc["access"] == "write" and not ("mfma" in ops and name == "C")}
     for step in range(columns * (K//32)):
         column, q = divmod(step, K//32)
-        regs = {}
-        ready = set()
-        pending_vm = set()
-        pending_reads = set()
-        pending_writes = []
-        published = False
-        stores = set()
-        reads = set()
-        mma = False
+        needed = {(r["slot"], a["offset"]//2 + e + (512*column if r["id"] in expanded else 0))
+                  for r in readers for a in lanes[r["id"]] for e in range(8)}
+        regs, ready, pending = {}, set(), {"vmem": set(), "lds": set()}
+        pending_writes, stores, reads = [], set(), set()
+        published, mma = False, "mfma" not in ops
         for item in loop["body"]:
             op, at = item["op"], f"q={q}, op={item['id']}"
-            if op.startswith("load_"):
-                prefix = op[-1]
-                values = []
-                for t, maps in enumerate(lanes):
-                    if prefix == "b" and t >= 64:
-                        values.append(None)
-                    else:
-                        values.append([(prefix, maps[prefix + "_row"] + (16*column if prefix == "b" else 0), 32*q + maps[prefix + "_k"] + e) for e in range(8)])
-                regs[prefix + "v"] = values
-                pending_vm.add(prefix + "v")
-            elif op == "wait_vmem":
-                ready.update(pending_vm)
-                pending_vm.clear()
-            elif op.startswith("store_"):
-                prefix, slot = op[-1], op[-1].upper()
+            addresses = lanes[item["id"]]
+            if op == "load":
+                fragments = []
+                for t, a in enumerate(addresses):
+                    row = a["row"] + (16*column if item["id"] in expanded else 0)
+                    fragments.append([(item["buffer"], row, 32*q+a["k"]+e) for e in range(8)]
+                                     if t//64 in item["waves"] else None)
+                regs[item["result"]] = fragments
+                pending["vmem"].add(item["result"])
+            elif op == "wait":
+                if item["counter"] == "lds":
+                    for slot, address, value in pending_writes:
+                        memory[slot][address] = value
+                    pending_writes.clear()
+                ready.update(pending[item["counter"]])
+                pending[item["counter"]].clear()
+            elif op == "global_store":
+                dest = item["buffer"]
+                require(dest in written and plan["grid"][0] == 1, "producer_collision", at)
+                require(item["value"] in ready, "completion_not_established", at)
+                for t, a in enumerate(addresses):
+                    if t//64 in item["waves"]:
+                        for by in range(plan["grid"][1]):
+                            for e, (src, r, k) in enumerate(regs[item["value"]][t]):
+                                index = (rows*by+a["row"])*buffers[dest]["shape"][1]+32*q+a["k"]+e
+                                require(index not in written[dest], "producer_collision", at)
+                                written[dest][index] = (src, ((0 if src in column_buffers else rows*by)+r)*buffers[src]["shape"][1]+k)
+            elif op == "store":
+                slot = item["slot"]
                 require(retired and not published, "premature_reuse", at)
-                require(prefix + "v" in ready, "completion_not_established", at)
-                for t, maps in enumerate(lanes):
-                    if prefix == "b" and t >= 64:
+                require(item["value"] in ready, "completion_not_established", at)
+                for t, a in enumerate(addresses):
+                    if t//64 not in item["waves"]:
                         continue
-                    for e, value in enumerate(regs[prefix + "v"][t]):
-                        address = maps[prefix + "_copy"] // 2 + e + (512*column if prefix == "b" else 0)
+                    for e, value in enumerate(regs[item["value"]][t]):
+                        address = a["offset"]//2 + e + (512*column if item["id"] in expanded else 0)
                         require((slot, address) not in stores, "producer_collision", f"{at}, {slot}:{address}")
                         stores.add((slot, address))
                         pending_writes.append((slot, address, (q, value)))
-            elif op == "wait_lds":
-                for slot, address, value in pending_writes:
-                    memory[slot][address] = value
-                pending_writes.clear()
-                ready.update(pending_reads)
-                pending_reads.clear()
             elif op == "barrier_publish":
-                require(not pending_writes and len(stores) == 1536, "publication_not_established", at)
+                require(not pending_writes and needed <= stores
+                        and all(memory[s].get(a, (None,))[0] == q for s, a in needed), "publication_not_established", at)
                 published, retired = True, False
-            elif op.startswith("read_"):
-                prefix, slot = op[-1], op[-1].upper()
+            elif op == "read":
+                slot, fragments = item["slot"], []
                 require(published and not retired, "publication_not_established", at)
-                values = []
-                for t, maps in enumerate(lanes):
-                    env = {"q": q, "t": t, "w": t//64, "l": t%64, "j": 0}
-                    wanted_generation = evaluate(generation, env)
-                    require(wanted_generation == q, "stale_generation", at)
+                for t, a in enumerate(addresses):
+                    require(evaluate(generation, {"q": q, "t": t, "w": t//64, "l": t%64, "j": 0}) == q, "stale_generation", at)
                     fragment = []
                     for e in range(8):
-                        address = maps[prefix + "_read"] // 2 + e + (512*column if prefix == "b" else 0)
+                        address = a["offset"]//2 + e + (512*column if item["id"] in expanded else 0)
                         value = memory[slot].get(address)
                         require(value is not None and value[0] == q, "stale_generation", f"{at}, {slot}:{address}")
                         fragment.append(value[1])
-                    values.append(fragment)
-                regs[prefix + "f"] = values
-                pending_reads.add(prefix + "f")
-                reads.add(prefix)
+                    fragments.append(fragment)
+                regs[item["result"]] = fragments
+                pending["lds"].add(item["result"])
+                reads.add(item["result"])
             elif op == "mfma":
-                require({"af", "bf"} <= ready, "completion_not_established", at)
-                for t in range(128):
-                    w, l = t//64, t%64
-                    for prefix in ("a", "b"):
-                        row = l % 16 + (16*w if prefix == "a" else 16*column)
-                        wanted = [(prefix, row, 32*q + 8*(l//16) + e) for e in range(8)]
-                        require(regs[prefix + "f"][t] == wanted, "fragment_map_mismatch", f"{at}, {prefix}, t={t}")
+                require({item["a"], item["b"]} <= ready, "completion_not_established", at)
+                for t in range(threads):
+                    env = {"t": t, "w": t//64, "l": t%64}
+                    for operand, buffer in (("a", "A"), ("b", "W")):
+                        row = evaluate(expression(TARGET[operand+"_row"]), env) + (16*column if buffer == "W" else 0)
+                        k = evaluate(expression(TARGET["k"]), env)
+                        wanted = [(buffer, row, 32*q+k+e) for e in range(8)]
+                        require(regs[item[operand]][t] == wanted, "fragment_map_mismatch", f"{at}, {operand}, t={t}")
                 mma = True
             elif op == "barrier_retire":
-                require(published and reads == {"a", "b"} and not pending_reads, "retirement_not_established", at)
+                require(published and reads == {r["result"] for r in readers} and not pending["lds"], "retirement_not_established", at)
                 retired = True
-        require(mma and retired and not pending_writes and not pending_reads and not pending_vm, "loop_end_obligation", f"q={q}")
+        require(mma and retired and not pending_writes and not any(pending.values()), "loop_end_obligation", f"q={q}")
+    effects = []
+    for dest, writes in written.items():
+        require(len(writes) == buffers[dest]["shape"][0]*buffers[dest]["shape"][1], "output_coverage", dest)
+        sources = {value[0] for value in writes.values()}
+        mismatch = next(([i, src, index] for i, (src, index) in writes.items() if i != index), None)
+        effects.append({"destination": dest, "source": next(iter(sources)) if len(sources) == 1 else None,
+                        "elements": len(writes), "same_index": mismatch is None, "first_mismatch": mismatch})
     return {
-        "status": "checked", "contract": plan["contract"], "shape": [M, N, K], "logical_shape": list(logical_shape), "threads_enumerated": 128,
-        "iterations_enumerated": K//32, "partitions": parts, "column_tiles": columns, "output_owners_per_block": 512*columns,
-        "lds_bytes": max(d["base"] + d["bytes"] for d in plan["lds"].values()),
+        "status": "checked", "contract": plan["contract"], "shape": list(kernel_shape), "threads_enumerated": threads,
+        "iterations_enumerated": K//32, "partitions": parts, "column_tiles": columns, "output_owners_per_block": 4*threads*columns if "mfma" in ops else None,
+        "lds_bytes": max((d["base"] + d["bytes"] for d in lds.values()), default=0),
+        "buffers": buffers, "column_operations": sorted(expanded), "global_stores": effects,
         "scope": "fixed-plan addresses, provenance, conservative publication/retirement protocol",
         "formal_proof": "not_implemented", "isa_translation_validation": "not_implemented",
         "hardware_numeric_semantics": "unknown",
     }
 
 
-def emit(plan):
-    checked = check(plan)
-    _, (M, N, K) = CONTRACTS[plan["contract"]]
-    maps = {name: render(expression(text)) for name, text in plan["maps"].items()}
-    a_base, b_base = plan["lds"]["A"]["base"], plan["lds"]["B"]["base"]
-    columns = range(plan["column_tiles"])
+def emit(plan, kernel_shape, buffers=None):
+    checked = check(plan, kernel_shape, buffers)
+    buffers, expanded = checked["buffers"], set(checked["column_operations"])
+    threads = plan["block"][0]
+    wave_count, rows = threads//64, threads//4
+    target = {name: render(expression(text)) for name, text in TARGET.items()}
+    columns = range(plan.get("column_tiles", 1))
     operands = ", ".join(f"bv{i}{{}}, bf{i}{{}}" for i in columns)
     accumulators = ", ".join(f"acc{i}{{0.f,0.f,0.f,0.f}}" for i in columns)
     totals = ", ".join(f"total{i}{{0.f,0.f,0.f,0.f}}" for i in columns)
-    reduce_parts = "\n    ".join(f"total{i} += acc{i};" for i in columns)
-    parts = plan["loop"]["partitions"]
-    chunk = (K//32)//parts
-    vmem_values = ", ".join(['"+v"(av)'] + [f'"+v"(bv{i})' for i in columns])
-    lds_values = ", ".join(['"+v"(af)'] + [f'"+v"(bf{i})' for i in columns])
-    code = {
-        "load_a": f"av = *reinterpret_cast<const u4*>(A + (m0 + {maps['a_row']})*{K}u + 32u*q + {maps['a_k']});",
-        "load_b": "\n    ".join(f"bv{i} = u4{{0,0,0,0}}; if (w == 0) bv{i} = *reinterpret_cast<const u4*>(W + (n0 + {16*i}u + {maps['b_row']})*{K}u + 32u*q + {maps['b_k']});" for i in columns),
-        "wait_vmem": f'asm volatile("s_waitcnt vmcnt(0)" : {vmem_values} :: "memory");',
-        "store_a": f'asm volatile("ds_write_b128 %0, %1" :: "v"(lds_base + {a_base}u + {maps["a_copy"]}), "v"(av) : "memory");',
-        "store_b": "\n    ".join(f'if (w == 0) asm volatile("ds_write_b128 %0, %1" :: "v"(lds_base + {b_base+1024*i}u + {maps["b_copy"]}), "v"(bv{i}) : "memory");' for i in columns),
-        # Tied values make register readiness a compiler dependency, not just a memory clobber.
-        "wait_lds": f'asm volatile("s_waitcnt lgkmcnt(0)" : {lds_values} :: "memory");',
-        "barrier_publish": "__syncthreads();", "barrier_retire": "__syncthreads();",
-        "read_a": f'asm volatile("ds_read_b128 %0, %1" : "=&v"(af) : "v"(lds_base + {a_base}u + {maps["a_read"]}) : "memory");',
-        "read_b": "\n    ".join(f'asm volatile("ds_read_b128 %0, %1" : "=&v"(bf{i}) : "v"(lds_base + {b_base+1024*i}u + {maps["b_read"]}) : "memory");' for i in columns),
-        "mfma": "\n    ".join(f"acc{i} = __builtin_amdgcn_mfma_f32_16x16x32_bf16(__builtin_bit_cast(b8, af), __builtin_bit_cast(b8, bf{i}), acc{i}, 0, 0, 0);" for i in columns),
-    }
-    body = "\n".join(f"    // HEIR {item['id']}\n    {code[item['op']]}" for item in plan["loop"]["body"])
-    stores = "\n".join(f'''  u4 acc_bits{i}=__builtin_bit_cast(u4, total{i});
+    reduce_parts = "\n    ".join(f"total{i} += acc{i};" for i in columns) if "mfma" in plan else ""
+    parts = plan["loop"].get("partitions", 1)
+    chunk = plan["loop"]["iterations"]//parts
+    names, body, serial = {}, [], Counter()
+    for item in (x for x in plan["loop"]["body"] if "result" in x):
+        prefix = ("b" if item["id"] in expanded else "a") + ("v" if item["op"] == "load" else "f")
+        names[item["result"]] = [prefix + (str(i) if item["id"] in expanded else (f"_{serial[prefix]}" if serial[prefix] else "")) for i in (columns if item["id"] in expanded else range(1))]
+        serial[prefix] += 1
+    for item in plan["loop"]["body"]:
+        op, code = item["op"], []
+        address = {field: render(expression(item[field])) for field in ("row", "k", "offset") if field in item}
+        if "waves" in item:
+            guard = "" if item["waves"] == list(range(wave_count)) else "if (" + " || ".join(f"w == {w}" for w in item["waves"]) + ") "
+        if op in ("load", "store", "read", "global_store"):
+            space = item.get("buffer", item.get("slot"))
+            fragments = columns if item["id"] in expanded else range(1)
+            for i in fragments:
+                if "buffer" in item:
+                    origin = f"n0 + {16*i}u" if item["id"] in expanded else "m0"
+                    pointer = f"{space} + ({origin} + {address['row']})*{buffers[space]['shape'][1]}u + 32u*q + {address['k']}"
+                    if op == "load":
+                        value = names[item["result"]][i]
+                        init = f"{value} = u4{{0,0,0,0}}; " if guard else ""
+                        code.append(f"{init}{guard}{value} = *reinterpret_cast<const u4*>({pointer});")
+                    else:
+                        code.append(f"{guard}*reinterpret_cast<u4*>({pointer}) = {names[item['value']][i]};")
+                else:
+                    base = plan["lds"][space]["base"] + (1024*i if item["id"] in expanded else 0)
+                    offset = f"lds_base + {base}u + {address['offset']}"
+                    if op == "store":
+                        code.append(f'{guard}asm volatile("ds_write_b128 %0, %1" :: "v"({offset}), "v"({names[item["value"]][i]}) : "memory");')
+                    else:
+                        code.append(f'asm volatile("ds_read_b128 %0, %1" : "=&v"({names[item["result"]][i]}) : "v"({offset}) : "memory");')
+        elif op == "wait":
+            counter, defining = ("vmcnt", "load") if item["counter"] == "vmem" else ("lgkmcnt", "read")
+            live = ", ".join(f'"+v"({name})' for x in plan["loop"]["body"] if x["op"] == defining for name in names[x["result"]])
+            code.append(f'asm volatile("s_waitcnt {counter}(0)" : {live} :: "memory");')
+        elif op == "mfma":
+            code = [f"{item['c']}{i} = __builtin_amdgcn_mfma_f32_16x16x32_bf16(__builtin_bit_cast(b8, {names[item['a']][0]}), __builtin_bit_cast(b8, {names[item['b']][i]}), {item['c']}{i}, 0, 0, 0);" for i in columns]
+        else:
+            code.append("__syncthreads();")
+        body.append(f"    // HEIR {item['id']}\n    " + "\n    ".join(code))
+    body = "\n".join(body)
+    stores = ""
+    if "mfma" in plan:
+        N = buffers["C"]["shape"][1]
+        stores = "\n".join(f'''  u4 acc_bits{i}=__builtin_bit_cast(u4, total{i});
   #pragma unroll
   for (unsigned j=0; j<4u; ++j) {{
     uint32_t bits=acc_bits{i}[j];
     uint16_t result=uint16_t((bits+0x7fffu+((bits>>16u)&1u))>>16u);
-    C[(m0+{maps['c_row']})*{N}u+n0+{16*i}u+{maps['c_col']}] = result;
+    C[(m0+{target['c_row']})*{N}u+n0+{16*i}u+{target['c_col']}] = result;
   }}''' for i in columns)
-    return f'''#include <hip/hip_runtime.h>
+    lds = f"  __shared__ __align__(16) uint32_t smem[{checked['lds_bytes']//4}];\n" if "lds" in plan else ""
+    lds_base = "  const unsigned lds_base=static_cast<unsigned>(reinterpret_cast<uintptr_t>(smem));\n" if "lds" in plan else ""
+    declarations = f"u4 av{{}}, af{{}}, {operands};\n  f4 {totals};" if "mfma" in plan else "u4 " + ", ".join(name+"{}" for group in names.values() for name in group) + ";"
+    initialize = f"    f4 {accumulators};\n" if "mfma" in plan else ""
+    reduction = f"    // HEIR ordered FP32 partial reduction\n    {reduce_parts}\n" if "mfma" in plan else ""
+    abi = ", ".join(("const " if desc["access"] == "read" else "") + "uint16_t* " + name for name, desc in buffers.items())
+    source = f'''#include <hip/hip_runtime.h>
 #include <stdint.h>
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx950__)
 #error HEIR requires gfx950
@@ -298,34 +369,31 @@ def emit(plan):
 using u4 = uint32_t __attribute__((ext_vector_type(4), may_alias));
 using b8 = __bf16 __attribute__((ext_vector_type(8)));
 using f4 = float __attribute__((ext_vector_type(4)));
-extern "C" __global__ __launch_bounds__(128)
-void heir_gemm(const uint16_t* A, const uint16_t* W, uint16_t* C) {{
-  __shared__ __align__(16) uint32_t smem[{checked['lds_bytes']//4}];
-  const unsigned t=threadIdx.x, w=t/64u, l=t%64u;
-  const unsigned m0=blockIdx.y*32u, n0=blockIdx.x*{16*plan['column_tiles']}u;
-  const unsigned lds_base=static_cast<unsigned>(reinterpret_cast<uintptr_t>(smem));
-  u4 av{{}}, af{{}}, {operands};
-  f4 {totals};
+extern "C" __global__ __launch_bounds__({threads})
+void heir_gemm({abi}) {{
+{lds}  const unsigned t=threadIdx.x, w=t/64u, l=t%64u;
+  const unsigned m0=blockIdx.y*{rows}u, n0=blockIdx.x*{16*len(columns)}u;
+{lds_base}  {declarations}
   #pragma unroll 1
   for (unsigned part=0; part<{parts}u; ++part) {{
-    f4 {accumulators};
-    #pragma unroll 1
+{initialize}    #pragma unroll 1
     for (unsigned q=part*{chunk}u; q<(part+1u)*{chunk}u; ++q) {{
 {body}
     }}
-    // HEIR ordered FP32 partial reduction
-    {reduce_parts}
-  }}
+{reduction}  }}
 {stores}
 }}
-// Independent single-instruction litmus; output is FP32 to isolate packing.
+'''
+    if "mfma" not in plan:
+        return source
+    return source + f'''// Independent single-instruction litmus; output is FP32 to isolate packing.
 extern "C" __global__ __launch_bounds__(64)
 void heir_mfma(const uint16_t* A, const uint16_t* W, float* C) {{
-  const unsigned l=threadIdx.x, r=l%16u, g=l/16u;
-  u4 a=*reinterpret_cast<const u4*>(A+r*32u+8u*g);
-  u4 b=*reinterpret_cast<const u4*>(W+r*32u+8u*g);
+  const unsigned l=threadIdx.x, w=0u;
+  u4 a=*reinterpret_cast<const u4*>(A+{target['a_row']}*32u+{target['k']});
+  u4 b=*reinterpret_cast<const u4*>(W+{target['b_row']}*32u+{target['k']});
   f4 c=__builtin_amdgcn_mfma_f32_16x16x32_bf16(
     __builtin_bit_cast(b8,a), __builtin_bit_cast(b8,b), f4{{0.f,0.f,0.f,0.f}}, 0,0,0);
-  for (unsigned j=0; j<4u; ++j) C[(4u*g+j)*16u+r]=c[j];
+  for (unsigned j=0; j<4u; ++j) C[{target['c_row']}*16u+{target['c_col']}]=c[j];
 }}
 '''
