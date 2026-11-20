@@ -121,6 +121,28 @@ This keeps Docker out of the Python core and lets non-GPU tasks stay lightweight
 
 Do not teach Evox about Docker, Slurm, GPUs, model types, or benchmark-specific metric names. A judge can report `resource_wait` for unavailable nodes, data, images, or rendezvous failures.
 
+### Use case: agent-guided ROCm kernel optimization
+
+This **inner loop**, adapted from [Phase 4 of the ROCm optimization discussion](https://chatgpt.com/share/6b000905-9bd4-83ec-8519-2848b7521872), tunes one kernel with the compiler and judge held fixed. HIP, Triton or FlyDSL can supply a seed or reference. The worker edits a hardware-explicit IR plan that says which lanes own each output and when shared data is ready. Controlled ISA edits at hotspots are a design option.
+
+```mermaid
+flowchart TD
+    C["Freeze operator semantics, input domain, tolerance and target GPU"] --> P["Worker revises kernel IR plan"]
+    P --> V{"Task-local IR proof obligations met?"}
+    V -->|Failed or unknown| X["Reject candidate"]
+    V -->|Proved| B["Build with ROCm; inspect compiler IR and disassemble the code object"]
+    B --> N{"Run that code object on device: output within tolerance of reference?"}
+    N -->|No| X
+    N -->|Yes| T["Time and profile on target GPU"]
+    T --> R["Rank eligible candidates only"]
+    R -->|Timing and profile guide next edit| P
+    X -->|Counterexample or diagnostic guides repair| P
+```
+
+The BF16 GEMM prototype on **MI355X/gfx950** proves scoped IR properties such as output ownership, memory bounds and ordering under stated synchronization assumptions. It still tests the compiled kernel against PyTorch on device. Neither an ISA inspection nor a passing numerical test proves full machine-code, floating-point or concurrency correctness; the prototype does not support MI455X.
+
+In a separate **outer loop**, a recurring bottleneck can motivate a compiler change. Evaluate that change with a frozen judge on an independent holdout before adopting it: a speedup on the kernel used for tuning is not evidence of generalization.
+
 ## Run artifacts
 
 ```text
