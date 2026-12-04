@@ -28,6 +28,10 @@ YAKK 在同一用例中只改一个因素，分别检查改动前后的输出、
 
 原版 [`rmsnorm_residual_fp4`](https://github.com/AMD-AGI/Primus-Turbo/blob/de8fa6ca7f4986334070d5ee62beee07552f8ad8/primus_turbo/pytorch/ops/normalization.py#L267-L311) 允许跳过 `y` 的写回，不是跳过归一化。[FlyDSL 行路径](https://github.com/AMD-AGI/Primus-Turbo/blob/de8fa6ca7f4986334070d5ee62beee07552f8ad8/primus_turbo/flydsl/quantization/mxfp4_quant_kernel.py#L702-L708) 传入了缩放参数，[列路径](https://github.com/AMD-AGI/Primus-Turbo/blob/de8fa6ca7f4986334070d5ee62beee07552f8ad8/primus_turbo/flydsl/quantization/mxfp4_quant_kernel.py#L872) 没有。候选修复是在列向 Hadamard 变换前应用 `rstd * gamma`，并增加一个只改 `rstd` 就能改变非零系数或尺度的对照。目前没有实测过的修复版。
 
+## 专项复现（不计入上述 922 项）
+
+[AMA-354：MXFP4 dGLU 在跨流 HBM 负载下写出错值](AMA-354.md)。在另一未修复版本 `25fb2df6` 上，两次单卡冷启动分别在第 685、762 次并发调用抓到首个坏字节；同一 kernel 的无负载、同流等量负载对照均未见差异。
+
 ## 查证与复现
 
 - [19 项逐键索引](keys.tsv) · [正确性复核和复现命令](history/YAKK_CORRECTNESS_REVIEW.md)
