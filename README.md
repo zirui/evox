@@ -31,32 +31,7 @@ evox eval --run /path/to/run --hypothesis "fuse optimizer updates"
 
 The Pi primary coordinates each trial. Only the worker edits the candidate; the task judge checks correctness and measures performance.
 
-```mermaid
-flowchart TB
-    P([Pi primary · choose one experiment]):::lead
-    subgraph team[Delegated roles]
-        R[Researcher · propose a hypothesis]:::reader
-        F[Profiler · interpret measured bottlenecks]:::reader
-        W[Worker · edit one candidate]:::writer
-        V[Reviewer · flag correctness and scope risks]:::reader
-    end
-    P --- R & F & W & V
-    K[/Domain references/] -.-> R
-    P -->|submit candidate via evox eval| J[Verifier · task judge, not an agent]:::judge
-    subgraph memory[Campaign memory]
-        G[Git nodes · exact candidate and parent]:::store
-        E[Trial files · results, logs and profiles]:::store
-        N[Memory notes · hypothesis and outcome]:::store
-    end
-    W -. candidate snapshot .-> G
-    J --> E --> N
-    N -->|consult before the next trial| P
-    classDef lead fill:#253858,color:#fff,stroke:#253858
-    classDef reader fill:#e8f1ff,color:#17365d,stroke:#6488bc
-    classDef writer fill:#fff2cf,color:#583b00,stroke:#c59322
-    classDef judge fill:#dcf5eb,color:#124937,stroke:#368669
-    classDef store fill:#f2edfa,color:#45345e,stroke:#9376af
-```
+![Domain references inform the agent team. The task judge evaluates each candidate, and trial memory feeds the next experiment.](docs/agent-loop.svg)
 
 `memory.md` records each hypothesis and links to its result. `history.jsonl` links each evaluated candidate's Git commit to its parent: the best trial when the candidate was submitted.
 

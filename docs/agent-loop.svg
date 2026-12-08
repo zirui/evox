@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="752" height="248" viewBox="0 0 752 248" role="img" aria-labelledby="title desc">
+  <title id="title">Evox multi-agent design</title>
+  <desc id="desc">The primary chooses an experiment and delegates to four roles. The researcher uses domain references to propose a change; the profiler interprets measurements; the worker edits the candidate; the reviewer checks the diff. The primary runs the task judge. Git nodes preserve versions, trial files preserve evidence, and notes inform the next experiment.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#60758b"/></marker>
+    <style>
+      text { font-family: system-ui, sans-serif; text-anchor: middle; fill: #24374a; font-size: 13px }
+      .name { font-weight: 650; font-size: 15px } .light { fill: white }
+      .line { fill: none; stroke: #60758b; stroke-width: 1.6; stroke-linejoin: round }
+      .end { marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect width="752" height="248" rx="12" fill="#f8fafc"/>
+  <!-- Delegation bus, with a separate input from the task references. -->
+  <path class="line" d="M376 59V78 M112 78H632"/>
+  <g class="line end"><path d="M112 78V94"/><path d="M281 78V94"/><path d="M457 78V94"/><path d="M632 78V94"/><path stroke-dasharray="3 3" d="M58 54V94"/></g>
+  <!-- Submit, record evidence, then feed the next decision. -->
+  <g class="line end"><path d="M476 37H546"/><path d="M716 37H736V192H718"/><path d="M457 148V169"/><path d="M633 216V236H112V218"/><path d="M28 192H12V8H376V15"/></g>
+  <g>
+    <rect x="28" y="21" width="168" height="33" rx="7" fill="#e7ecf1"/>
+    <rect x="276" y="16" width="200" height="43" rx="8" fill="#213d59"/>
+    <rect x="548" y="16" width="168" height="43" rx="8" fill="#d3ecdf"/>
+    <rect x="28" y="95" width="168" height="53" rx="8" fill="#dfebf8"/>
+    <rect x="201" y="95" width="160" height="53" rx="8" fill="#dfebf8"/>
+    <rect x="374" y="95" width="166" height="53" rx="8" fill="#ffebbe"/>
+    <rect x="548" y="95" width="168" height="53" rx="8" fill="#dfebf8"/>
+    <rect x="28" y="170" width="168" height="46" rx="8" fill="#eae4f4"/>
+    <rect x="374" y="170" width="166" height="46" rx="8" fill="#eae4f4"/>
+    <rect x="548" y="170" width="168" height="46" rx="8" fill="#eae4f4"/>
+  </g>
+  <text x="112" y="42">Domain references</text>
+  <text class="name light" x="376" y="34">Pi primary</text><text class="light" x="376" y="51">Choose the next experiment</text>
+  <text class="name" x="632" y="34">Task judge</text><text x="632" y="51">Verify and score</text>
+  <text class="name" x="112" y="116">Researcher</text><text x="112" y="136">Propose a hypothesis</text>
+  <text class="name" x="281" y="116">Profiler</text><text x="281" y="136">Find the bottleneck</text>
+  <text class="name" x="457" y="116">Worker</text><text x="457" y="136">Implement the change</text>
+  <text class="name" x="632" y="116">Reviewer</text><text x="632" y="136">Check scope and risks</text>
+  <text class="name" x="112" y="189">Memory notes</text><text x="112" y="207">Hypothesis and outcome</text>
+  <text class="name" x="457" y="189">Git nodes</text><text x="457" y="207">Candidate and parent</text>
+  <text class="name" x="632" y="189">Trial files</text><text x="632" y="207">Result, logs and profile</text>
+</svg>
