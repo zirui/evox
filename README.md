@@ -5,7 +5,8 @@ Evox is a recursive self-improvement (RSI) system for ML workloads, from individ
 ## Install and try
 
 ```bash
-cd /shared_nfs/zirui/code/evox
+git clone https://github.com/zirui/evox.git
+cd evox
 python3 -m pip install -e .
 evox "Maximize the toy value" --task toy --dry-run
 ```
@@ -43,7 +44,7 @@ A task is only `task.toml`, `task.md`, and an executable judge:
 schema_version = 1
 name = "flux1"
 goal = "Minimize time to target loss without violating convergence."
-repo = "/shared_nfs/zirui/code/OmniFlow"
+repo = "/path/to/OmniFlow"  # Replace with your local checkout.
 base = "HEAD"
 budget = 20
 timeout = 21600
