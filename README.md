@@ -1,20 +1,6 @@
 # Evox
 
-**A native multi-agent system for self-evolving ML optimization.**
-
-Evox gives a native coding-agent team one generic, **profile/evaluation-driven** optimization loop while keeping measurement in a deterministic, task-owned judge. It is deliberately small: one task contract, one higher-is-better score, one candidate worktree, one formal evaluation command.
-
-## Why
-
-The useful ideas retained from auto-kernel are:
-
-- the judge—not agent prose—is the source of truth;
-- candidates are content-addressed and linked to their parent trial;
-- only one worker writes a candidate worktree;
-- infrastructure waits are not scientific failures and do not consume budget;
-- cheap checks belong before expensive E2E evaluation.
-
-Domain policy does **not** belong in Evox. Kernel correctness, validation loss, throughput, time-to-quality, MLPerf convergence, Slurm topology, and profiling remain inside each task's judge.
+Evox is a recursive self-improvement (RSI) system for ML workloads, from individual kernels to end-to-end training and inference. Agents use results from earlier trials to choose the next code change. Each task defines its own correctness checks and score.
 
 ## Install and try
 
@@ -40,6 +26,39 @@ evox eval --run /path/to/run --hypothesis "fuse optimizer updates"
 ```
 
 `eval` is normally called by the primary session. It rejects out-of-scope diffs, invokes the judge, validates its result, appends history, and updates the best trial.
+
+## Multi-agent design
+
+The Pi primary coordinates each trial. Only the worker edits the candidate; the task judge checks correctness and measures performance.
+
+```mermaid
+flowchart TB
+    P([Pi primary · choose one experiment]):::lead
+    subgraph team[Delegated roles]
+        R[Researcher · propose a hypothesis]:::reader
+        F[Profiler · interpret measured bottlenecks]:::reader
+        W[Worker · edit one candidate]:::writer
+        V[Reviewer · flag correctness and scope risks]:::reader
+    end
+    P --- R & F & W & V
+    K[/Domain references/] -.-> R
+    P -->|submit candidate via evox eval| J[Verifier · task judge, not an agent]:::judge
+    subgraph memory[Campaign memory]
+        G[Git nodes · exact candidate and parent]:::store
+        E[Trial files · results, logs and profiles]:::store
+        N[Memory notes · hypothesis and outcome]:::store
+    end
+    W -. candidate snapshot .-> G
+    J --> E --> N
+    N -->|consult before the next trial| P
+    classDef lead fill:#253858,color:#fff,stroke:#253858
+    classDef reader fill:#e8f1ff,color:#17365d,stroke:#6488bc
+    classDef writer fill:#fff2cf,color:#583b00,stroke:#c59322
+    classDef judge fill:#dcf5eb,color:#124937,stroke:#368669
+    classDef store fill:#f2edfa,color:#45345e,stroke:#9376af
+```
+
+`memory.md` records each hypothesis and links to its result. `history.jsonl` links each evaluated candidate's Git commit to its parent: the best trial when the candidate was submitted.
 
 ## Task contract
 
@@ -168,6 +187,7 @@ In a separate **outer loop**, a recurring bottleneck can motivate a compiler cha
   task.md
   state.json
   history.jsonl
+  memory.md
   summary.md
   agent.stdout.log
   agent.stderr.log
