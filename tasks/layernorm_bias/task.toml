@@ -1,0 +1,8 @@
+schema_version = 1
+name = "layernorm_bias"
+goal = "Reduce layer norm plus bias latency without changing its response to a bias edit."
+repo = "../.."
+budget = 10
+timeout = 120
+writable = ["tasks/layernorm_bias/candidate.py"]
+judge = ["python3", "-I", "{task_dir}/judge.py"]

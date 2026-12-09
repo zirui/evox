@@ -1,0 +1,7 @@
+# Non-packed SFT preprocessing
+
+Run in a Primus-compatible PyTorch environment with `tokenizers`; no GPU needed. Set `VERIFY_INFRA_ROOT` to a read-only [verify-infra checkout at 5a4ac13](https://github.com/zirui/verify-infra/tree/5a4ac1398b3551f76a23325c045c8c61494b8e25); the judge pins the actual `target_mask/check.py` digest. Set `SFT_TOKENIZER` to the DeepSeek V2 Lite tokenizer in the [case instructions](https://github.com/zirui/verify-infra/tree/main/target_mask). Keep both outside the candidate. The default `repo` is a sibling `Primus` checkout; select a clean, passing base before starting Evox.
+
+For a reproducible passing control, start an isolated Primus checkout at `462ae1552236ae7329d449e70c418ed8659e4a56`, insert `loss_mask_tensor = loss_mask_tensor.roll(-1)` immediately before `loss_mask_tensor[-1] = 0` in `primus/backends/megatron/sft/preprocessing.py`, and commit the repair locally. Removing this line must fail the exact-fit and padded non-packed cases. For a passing candidate control, retain the shift but replace `torch.tensor(loss_mask, dtype=torch.int64)` with `torch.from_numpy(loss_mask.copy())`. Never use the stock failing implementation as a performance baseline.
+
+All six packed/non-packed checks must pass on the candidate before timing its non-packed preprocessing helper. Score is rows/second for the fixed Alpaca row padded to 128, median of seven 100-call batches. This includes tokenization but excludes tokenizer loading and does not measure training or validate other rows.

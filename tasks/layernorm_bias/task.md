@@ -1,0 +1,5 @@
+# Layer norm plus bias
+
+Optimize `run(x, bias)` for a 256×1024 FP32 matrix and a 1024-element additive bias. Run inside a PyTorch ROCm environment with one idle GPU exposed. Set `RKV_ROOT` to a read-only checkout of [RKV at a542a9b](https://github.com/zirui/rocm-kernel-verifier/tree/a542a9bc506ac6fe600cca17fbed2cce8b17c4ca). The judge checks the hash of the actual oracle file before loading it.
+
+A fixed CPU FP64 reference predicts the base output and the response to changing bias[17] by one. Both phases have absolute error budget 2e-5. Only a passing RKV pair is timed (median GPU event latency over nine batches, higher inverse latency is better). Removing the bias must fail the delta check even though the base is correct. An unobservable edit or missing device is not a pass. For a passing candidate control, use `F.layer_norm(x, (x.shape[-1],), bias=bias)` (apply the bias inside the normalization kernel rather than in a second operation). This is one shape and one sensitivity check, not a general LayerNorm qualification or a training throughput result.

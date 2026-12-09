@@ -87,9 +87,13 @@ The judge must write:
 
 `score` is always higher-is-better. Only `status=ok` plus `eligible=true` can become best. Status is one of `ok`, `invalid`, `resource_wait`, or `error`; `resource_wait` does not consume the candidate budget. Every result also reports `profile.status` as `ok`, `skipped`, `resource_wait`, or `error`. The judge may internally run any cheap-to-expensive ladder, but Evox has no kernel-specific fixed tiers. After each successful profile, the dedicated read-only profiler agent converts the counters and traces into the next hypothesis.
 
+Each entry in `checks` is a required boolean `passed` verdict; keep diagnostics in `metrics` or artifacts. A failed check cannot be eligible. An outer judge timeout is an execution error and consumes a trial, not evidence of unavailable resources.
+
+External verifiers are task dependencies, not Evox submodules. See [layernorm_bias](tasks/layernorm_bias/task.md) for a pinned kernel response oracle and [sft_mask](tasks/sft_mask/task.md) for a candidate-bound framework check. These small recipes run inside their prepared environment; the core does not install or discover verifier packages.
+
 ## ROCm Docker runtime
 
-All checked-in ROCm/GPU tasks run their judge through `run_docker.sh`. The default image is:
+Several ROCm/GPU tasks run their judge through `run_docker.sh`. The default image is:
 
 ```text
 zirui3/evox:v0.1

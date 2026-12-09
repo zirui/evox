@@ -1,5 +1,7 @@
 # YAKK：Primus-Turbo 正确性归档
 
+这是只读历史快照。新扫描、逐键复验和最新覆盖结果在 [rocm-kernel-verifier 的 YAKK 台账](https://github.com/zirui/rocm-kernel-verifier/tree/main/docs/primus-yakk) 维护；历史通过数不代表新版本已验证。
+
 在 MI355X（gfx950）上扫描了 [Primus-Turbo `de8fa6ca`](https://github.com/AMD-AGI/Primus-Turbo/commit/de8fa6ca7f4986334070d5ee62beee07552f8ad8)。截至 2026-12-01，**922 项中有 803 项通过、19 项确认差异、100 项未计分**。19 项差异归为三组，不是 19 个独立缺陷。
 
 | 问题 | 涉及的公开算子 | 差异项 | 修复状态 |

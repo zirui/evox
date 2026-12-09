@@ -75,6 +75,11 @@ def validate_result(raw: Any) -> dict[str, Any]:
         raw.setdefault(key, empty)
         if not isinstance(raw[key], expected):
             raise TypeError(f"{key} has the wrong type")
+    for check in raw["checks"]:
+        if not isinstance(check, dict) or not isinstance(check.get("passed"), bool):
+            raise ValueError("each required check needs a boolean passed verdict")
+        if eligible and not check["passed"]:
+            raise ValueError("eligible result contains a failed required check")
     raw.setdefault("summary", "")
     if not isinstance(raw["summary"], str):
         raise TypeError("summary must be a string")
@@ -118,9 +123,9 @@ def run_judge(task: Task, worktree: Path, trial_dir: Path) -> dict[str, Any]:
         stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
         (trial_dir / "stdout.log").write_text(stdout)
         (trial_dir / "stderr.log").write_text(stderr)
-        result = {"status": "resource_wait", "eligible": False, "score": None,
+        result = {"status": "error", "eligible": False, "score": None,
                   "metrics": {}, "checks": [], "artifacts": [],
-                  "profile": {"status": "resource_wait"},
+                  "profile": {"status": "error"},
                   "summary": f"judge timed out after {task.timeout}s"}
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         result = {"status": "error", "eligible": False, "score": None,
