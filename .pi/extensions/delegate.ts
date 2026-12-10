@@ -51,8 +51,35 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  const researchers = Number(process.env.EVOX_RESEARCHERS ?? 1);
+  if (researchers > 1) pi.registerTool({
+    name: "swarm",
+    label: "Research swarm",
+    description: "Investigate distinct questions with read-only researchers. Include evidence paths in each question.",
+    executionMode: "sequential",
+    reachesTools: () => ["delegate"],
+    parameters: Type.Object({ questions: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }) }),
+    async execute(_id, { questions }, signal, _update, ctx) {
+      const queue = [...new Set(questions.map(q => q.trim()))];
+      if (queue.includes("")) throw new Error("empty research question");
+      const results = new Array<string>(queue.length);
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(researchers, queue.length) }, async () => {
+        while (next < queue.length && !signal?.aborted) {
+          const i = next++;
+          const report = await ctx.executeTool("delegate", { role: "researcher", task: queue[i] }, { signal });
+          const text = report.result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+          results[i] = `${queue[i]}\n${report.isError ? "Research failed: " : ""}${text}`;
+        }
+      }));
+      signal?.throwIfAborted();
+      return { content: [{ type: "text", text: results.join("\n\n") }], details: { questions: queue } };
+    },
+  });
+
   pi.registerTool({
     name: "delegate",
+    executionMode: "sequential",
     label: "Delegate",
     description: "Run one Evox researcher, profiler, reviewer, or worker in an isolated in-process Pi session.",
     parameters: Type.Object({

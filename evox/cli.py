@@ -236,16 +236,24 @@ def _restore_best(run_dir: Path, state: dict[str, Any]) -> None:
         subprocess.run(["git", "apply", str(patch)], cwd=worktree, check=True)
 
 
-def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path:
+def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool, researchers: int = 1) -> Path:
+    if researchers < 1:
+        raise ValueError("--researchers must be positive")
     run_dir = run_dir.resolve()
     if dry_run:
         state = {"worktree": str(run_dir / "worktree")}
     else:
         state = _create_run(task, run_dir)
     prompt = _prompt(task, run_dir, state, problem)
+    tools = "read,bash,delegate"
+    if researchers > 1:
+        tools += ",swarm"
+        prompt += (f"\nFor the research step, use `swarm` with a list of distinct questions and the "
+                   f"relevant judge artifact paths. Up to {researchers} read-only researchers will "
+                   "work in parallel. Compare their evidence and send one hypothesis to the worker.")
     extension = ROOT / ".pi" / "extensions" / "delegate.ts"
     default = ("pi", "--approve", "--mode", "json", "--no-session", "--no-extensions",
-               "-e", str(extension), "--tools", "read,bash,delegate", "{prompt}")
+               "-e", str(extension), "--tools", tools, "{prompt}")
     command = task.primary_command or default
     argv = expand_argv(command, task, prompt=prompt)
     if not any("{prompt}" in item for item in command):
@@ -255,7 +263,7 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
         return run_dir
 
     env = {**os.environ, "EVOX_ROOT": str(ROOT), "EVOX_SOURCE_ROOT": str(ROOT),
-           "EVOX_WORKTREE": state["worktree"],
+           "EVOX_WORKTREE": state["worktree"], "EVOX_RESEARCHERS": str(researchers),
            "EVOX_EVAL_PREFIX": command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir)])}
     with (run_dir / "agent.stdout.log").open("w") as stdout, (run_dir / "agent.stderr.log").open("w") as stderr:
         completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)
@@ -321,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser("run", help="start one native multi-agent campaign")
     run.add_argument("problem", help="the optimization problem in natural language")
     run.add_argument("--task", help="task.toml path or built-in task name (default: ./task.toml)")
+    run.add_argument("-n", "--researchers", type=int, default=1, help="parallel read-only research slots (default: 1)")
     run.add_argument("--run-dir")
     run.add_argument("--dry-run", action="store_true")
     evaluate_parser = commands.add_parser("eval", help="run the trusted judge once")
@@ -334,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             task = load_task(_task_path(args.task, args.problem))
             path = Path(args.run_dir).resolve() if args.run_dir else _default_run_dir(task)
-            print(run_campaign(task, path, args.problem, args.dry_run))
+            print(run_campaign(task, path, args.problem, args.dry_run, args.researchers))
         elif args.command == "eval":
             print(json.dumps(evaluate(Path(args.run), args.hypothesis), indent=2, sort_keys=True))
         else:

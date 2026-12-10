@@ -58,6 +58,26 @@ def test_default_primary_disables_extension_discovery(tmp_path, capsys):
     ]
 
 
+@pytest.mark.parametrize("width", [1, 3])
+def test_swarm_cli_selects_research_tool(tmp_path, capsys, width):
+    from evox.cli import main
+
+    task = make_task(tmp_path)
+    assert main(["optimize", "--task", str(task.path), "-n", str(width), "--dry-run"]) == 0
+    plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    argv = plan["argv"]
+    tools = argv[argv.index("--tools") + 1].split(",")
+    assert ("swarm" in tools) == (width > 1)
+    assert (f"Up to {width} read-only researchers" in argv[-1]) == (width > 1)
+
+
+def test_invalid_swarm_width_does_not_create_run(tmp_path):
+    run = tmp_path / "run"
+    with pytest.raises(ValueError, match="positive"):
+        run_campaign(make_task(tmp_path), run, "optimize", False, researchers=0)
+    assert not run.exists()
+
+
 def test_nonzero_primary_exit_fails_campaign(tmp_path):
     task = make_task(tmp_path)
     with task.path.open("a") as handle:

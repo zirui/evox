@@ -32,6 +32,12 @@ evox eval --run /path/to/run --hypothesis "fuse optimizer updates"
 
 The Pi primary coordinates each trial. Only the worker edits the candidate; the task judge checks correctness and measures performance.
 
+```bash
+evox "Maximize the toy value" --task toy -n 3
+```
+
+Inspired by [mini-swarm](https://github.com/Awayfaring/mini-swarm), `-n` sets the number of **read-only research slots**, not the number of writers. The primary submits a batch of distinct questions; the next free slot takes the next question. Reports return in question order. The primary picks one evidence-backed hypothesis for the worker, then evaluates it against the same shared trial budget. The queue is in memory for that batch only. Omitting `-n` (or using `-n 1`) keeps the original single-researcher workflow.
+
 ![Domain references inform the agent team. The task judge evaluates each candidate, and trial memory feeds the next experiment.](docs/agent-loop.svg)
 
 `memory.md` records each hypothesis and links to its result. `history.jsonl` links each evaluated candidate's Git commit to its parent: the best trial when the candidate was submitted.
