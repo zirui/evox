@@ -9,7 +9,7 @@ Optimize `candidate.py` for the `rmsnorm_bwd` workload from kernel-evals. The ta
 - Timed GPU inputs are fresh and timed outputs are validated.
 - Every eligible trial requires parsed `rocprofv3` trace and PMC evidence on `rocm_smoke`.
 - The score is kernel-evals objective-device geometric-mean speedup and is always higher-is-better.
-- Missing GPU, runtime dependencies, profiler, or benchmark roots are `resource_wait`, not negative optimization evidence.
+- Confirmed missing resources are `resource_wait`. A validation or profiling timeout is an execution `error` and consumes a trial; it is not a numerical failure.
 
 ## Profile-driven loop
 
