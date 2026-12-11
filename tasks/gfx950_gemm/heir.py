@@ -75,7 +75,7 @@ def read_plan(path):
     return json.loads(Path(path).read_text(), object_pairs_hook=unique)
 
 
-def check(plan, kernel_shape, buffers=None):
+def check(plan, kernel_shape, buffers=None, *, tile_views=None):
     require(type(plan) is dict and type(plan.get("loop")) is dict, "schema", "plan/loop")
     loop = plan["loop"]
     require(type(loop.get("body")) is list and 1 <= len(loop["body"]) <= 32, "schema", "body")
@@ -113,6 +113,21 @@ def check(plan, kernel_shape, buffers=None):
             mfma={"opcode": OPCODE, "controls": [0, 0, 0]}, output={"dtype": "bf16", "rounding": "rne", "mode": "overwrite"})
     for key, value in expected.items():
         require(json.dumps(plan[key], sort_keys=True) == json.dumps(value, sort_keys=True), "unsupported_contract", key)
+    weight_origin = 0
+    if tile_views is not None:
+        require("mfma" in ops and "global_store" not in ops, "tile_views", "MFMA only")
+        require(tuple(buffers) == ("A", "W", "C") and tuple(kernel_shape) == (M, N, K)
+                and [d["access"] for d in buffers.values()] == ["read", "read", "write"]
+                and buffers["C"]["shape"] == [M, N] and buffers["W"]["shape"][1] == K,
+                "tile_views", "packed A/W/C bindings")
+        require(type(tile_views) is list and len(tile_views) == M//rows, "tile_views", "one view per block Y")
+        for view in tile_views:
+            require(type(view) in (list, tuple) and len(view) == 2 and all(type(x) is int for x in view),
+                    "tile_views", "expected [packed_row, weight_row]")
+            require(0 <= view[1] <= buffers["W"]["shape"][0] - N, "tile_views", "weight rows out of bounds")
+        require(sorted(view[0] for view in tile_views) == list(range(0, M, rows)),
+                "tile_views", "packed rows must exactly partition A/C into tiles")
+        weight_origin = max(view[1] for view in tile_views)
     lds = plan.get("lds", {})
     keys(lds, {"A", "B"} if lds else set(), "LDS slots")
     occupied = set()
@@ -185,7 +200,7 @@ def check(plan, kernel_shape, buffers=None):
             if "buffer" in item and t//64 in item["waves"]:
                 nr, nk = buffers[item["buffer"]]["shape"]
                 extent = 16 if item["id"] in expanded else rows
-                origin = 16*columns*plan["grid"][0]-16 if item["id"] in expanded else rows*(plan["grid"][1]-1)
+                origin = weight_origin + 16*columns*plan["grid"][0]-16 if item["id"] in expanded else rows*(plan["grid"][1]-1)
                 require(address["row"] < extent and origin+address["row"] < nr and address["k"]+8 <= 32 and address["k"]%8 == 0 and nk%8 == 0 and 32*(loop["iterations"]-1)+address["k"]+8 <= nk, "global_access_interval", item["id"])
             if "offset" in address:
                 require(address["offset"] % 16 == 0 and address["offset"] + 16 <= (a_bytes if item["slot"] == "A" else 1024), "lds_access_interval", item["id"])
@@ -292,8 +307,8 @@ def check(plan, kernel_shape, buffers=None):
     }
 
 
-def emit(plan, kernel_shape, buffers=None):
-    checked = check(plan, kernel_shape, buffers)
+def emit(plan, kernel_shape, buffers=None, *, tile_views=None):
+    checked = check(plan, kernel_shape, buffers, tile_views=tile_views)
     buffers, expanded = checked["buffers"], set(checked["column_operations"])
     threads = plan["block"][0]
     wave_count, rows = threads//64, threads//4
@@ -321,6 +336,8 @@ def emit(plan, kernel_shape, buffers=None):
             for i in fragments:
                 if "buffer" in item:
                     origin = f"n0 + {16*i}u" if item["id"] in expanded else "m0"
+                    if tile_views is not None and item["id"] in expanded:
+                        origin = "w0 + " + origin
                     pointer = f"{space} + ({origin} + {address['row']})*{buffers[space]['shape'][1]}u + 32u*q + {address['k']}"
                     if op == "load":
                         value = names[item["result"]][i]
@@ -361,6 +378,10 @@ def emit(plan, kernel_shape, buffers=None):
     initialize = f"    f4 {accumulators};\n" if "mfma" in plan else ""
     reduction = f"    // HEIR ordered FP32 partial reduction\n    {reduce_parts}\n" if "mfma" in plan else ""
     abi = ", ".join(("const " if desc["access"] == "read" else "") + "uint16_t* " + name for name, desc in buffers.items())
+    origins = f"m0=blockIdx.y*{rows}u, n0=blockIdx.x*{16*len(columns)}u"
+    if tile_views is not None:
+        abi += ", const uint32_t* views"
+        origins = f"m0=views[2u*blockIdx.y], w0=views[2u*blockIdx.y+1u], n0=blockIdx.x*{16*len(columns)}u"
     source = f'''#include <hip/hip_runtime.h>
 #include <stdint.h>
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx950__)
@@ -372,7 +393,7 @@ using f4 = float __attribute__((ext_vector_type(4)));
 extern "C" __global__ __launch_bounds__({threads})
 void heir_gemm({abi}) {{
 {lds}  const unsigned t=threadIdx.x, w=t/64u, l=t%64u;
-  const unsigned m0=blockIdx.y*{rows}u, n0=blockIdx.x*{16*len(columns)}u;
+  const unsigned {origins};
 {lds_base}  {declarations}
   #pragma unroll 1
   for (unsigned part=0; part<{parts}u; ++part) {{

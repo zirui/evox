@@ -2,6 +2,8 @@
 
 Evox is a recursive self-improvement (RSI) system for ML workloads, from individual kernels to end-to-end training and inference. Agents use results from earlier trials to choose the next code change. Each task defines its own correctness checks and score.
 
+The [ROCm compiler design](rocm-compiler-plan.md) is the compiler research track: CAKE-style hardware-explicit schedules, AMDGPU ISA as the execution and control boundary, and Lean verification. The compiler and verifier live in the task, not in the Evox campaign core.
+
 ## Install and try
 
 ```bash
@@ -120,44 +122,9 @@ This keeps Docker out of the Python core and lets non-GPU tasks stay lightweight
 
 Do not teach Evox about Docker, Slurm, GPUs, model types, or benchmark-specific metric names. A judge can report `resource_wait` for unavailable nodes, data, images, or rendezvous failures.
 
-### Use case: agent-guided ROCm kernel optimization
+### Use case: agent-guided ROCm compilation
 
-[Phase 4 of the ROCm optimization discussion](https://chatgpt.com/share/6b000905-9bd4-83ec-8519-2848b7521872) presents this target workflow for generating and optimizing a kernel:
-
-```text
-Operator Specification
-        |
-        v
-Generate HIP / Triton / FlyDSL
-        |
-        v
-Compile with ROCm Toolchain
-        |
-        v
-Extract Compiler IR / ISA
-        |
-        v
-Formal Verification
-  - Functional correctness
-  - Numerical precision
-  - Memory safety
-  - Concurrency safety
-        |
-        v
-Benchmark on MI355X / MI455X
-        |
-        v
-Performance Analysis
-        |
-        v
-Agent Optimization
-        |
-        +--------> Repeat
-```
-
-In the BF16 GEMM prototype on **MI355X/gfx950**, the candidate is a hardware-explicit IR plan. The judge proves scoped IR properties such as output ownership and memory bounds; a failed or unknown required proof excludes the candidate from ranking. It checks the compiled kernel against PyTorch on device and times it on the GPU. Full coverage of the four proof categories and support for MI455X are design targets.
-
-In a separate **outer loop**, a recurring bottleneck can motivate a compiler change. Evaluate that change with a frozen judge on an independent holdout before adopting it: a speedup on the kernel used for tuning is not evidence of generalization.
+The [gfx950 HEIR prototype](tasks/gfx950_gemm/task.md) lowers hardware-explicit BF16 GEMM and bitwise copy plans through HIP/LLVM, checks scoped IR properties in Lean, and runs independent correctness tests and timing on MI355X. Machine-code proof is currently limited to a copy instruction window, not whole-kernel correctness. See the [compiler design](rocm-compiler-plan.md) for the ISA verification roadmap and the [validation index](tasks/gfx950_gemm/validation.md) for results and limits.
 
 ## Run artifacts
 
