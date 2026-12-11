@@ -89,7 +89,7 @@ The judge must write:
 
 Each entry in `checks` is a required boolean `passed` verdict; keep diagnostics in `metrics` or artifacts. A failed check cannot be eligible. An outer judge timeout is an execution error and consumes a trial, not evidence of unavailable resources.
 
-External verifiers are task dependencies, not Evox submodules. See [layernorm_bias](tasks/layernorm_bias/task.md) for a pinned kernel response oracle and [sft_mask](tasks/sft_mask/task.md) for a candidate-bound framework check. These small recipes run inside their prepared environment; the core does not install or discover verifier packages.
+External verifiers are task dependencies, not Evox submodules. See [layernorm_bias](tasks/layernorm_bias/task.md) for a pinned kernel response oracle and [sft_mask](tasks/sft_mask/task.md) for candidate-bound preprocessing. [fsdp2_update](tasks/fsdp2_update/task.md) checks the reduced gradient and AdamW parameter delta of a real distributed trainer step before timing. These small recipes run inside their prepared environment; the core does not install or discover verifier packages.
 
 ## ROCm Docker runtime
 
