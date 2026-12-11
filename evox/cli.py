@@ -243,7 +243,7 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool) -> Path
     else:
         state = _create_run(task, run_dir)
     prompt = _prompt(task, run_dir, state, problem)
-    extension = ROOT / ".pi" / "extensions" / "delegate.ts"
+    extension = ROOT / ".pi" / "delegate.ts"
     default = ("pi", "--approve", "--mode", "json", "--no-session", "--no-extensions",
                "-e", str(extension), "--tools", "read,bash,delegate", "{prompt}")
     command = task.primary_command or default
