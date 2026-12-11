@@ -70,6 +70,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(viewed.split("// Independent single-instruction litmus")[1],
                          dense.split("// Independent single-instruction litmus")[1])
 
+    def test_four_waves_share_b_with_tile_views(self):
+        self.geometry(4, (128,64,64), columns=4)
+        views = [(64,0), (0,0)]
+        self.assertEqual(check(self.plan, self.shape, tile_views=views)["lds_bytes"], 8192)
+        self.assertEqual(emit(self.plan, self.shape, tile_views=views).count("if (w == 0)"), 8)
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [0,2]
+        with self.assertRaisesRegex(ValueError, "producer_collision"):
+            check(self.plan, self.shape, tile_views=views)
+
     def test_tile_views_bounds_and_coverage(self):
         self.geometry(2, (64,32,64))
         bindings = {"A": {"shape": [64,64], "access": "read"},

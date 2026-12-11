@@ -36,6 +36,7 @@ def main():
     cli.add_argument("output", type=Path, help="new evidence directory")
     cli.add_argument("--pci", required=True, help="PCI identity of the only exposed MI355X")
     cli.add_argument("--columns", type=int, choices=(1, 4), default=1, help="baseline or four-column A reuse")
+    cli.add_argument("--waves", type=int, choices=(2, 4), default=2, help="waves sharing the W tile")
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir()
@@ -69,6 +70,11 @@ def main():
     plan = read_plan(Path(__file__).with_name("reference_plan.json"))
     plan["column_tiles"] = args.columns
     plan["lds"]["B"]["bytes"] = 1024*args.columns
+    plan["block"][0] = 64*args.waves
+    plan["lds"]["A"]["bytes"] = plan["lds"]["B"]["base"] = 1024*args.waves
+    for item in plan["loop"]["body"]:
+        if item["id"] in {"ga", "sa"}:
+            item["waves"] = list(range(args.waves))
     rows = plan["block"][0]//4
     results = []
     # Dense runs exactly the same inputs and plan twice, with and without an explicit view.

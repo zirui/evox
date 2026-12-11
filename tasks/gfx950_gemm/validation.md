@@ -73,6 +73,35 @@ CRS 198 单卡验收根：`/shared_nfs/zirui/jobs/evox-tile-views.HixOoLUU/attem
 
 C4 仍约慢原模块 2.0–2.1×；C4 建表/pack/unpack 的分段中位数分别为空专家 **75/78/40 μs**、skew **75/61/37 μs**。主核仍最大，且**单独的主核**超过原模块整调用。暂不因 adapter 成本先造 native tail；先用同一探针检验核内瓶颈（例如结合 ISA 和 PMCs 区分重复搬运、全 drain 等待与 occupancy），再决定是否扩 LDS 代际/pipeline。此证据不归因到任何一项，也不宣称 C4 普遍最优、训练正确、正式 campaign score 或机器证明。
 
+<a id="primus-p0-p1"></a>
+
+## P0/P1：Primus corpus、C4 核内诊断与一次调度改进
+
+证据根：`/shared_nfs/zirui/jobs/evox-heir-p0p1.d5wrYSPa/`。沿用上节的 Primus/Megatron commits、Turbo 0.4.1.dev51、镜像和 MI355X card6。运行命令、源快照、退出和 GPU 前/后检留在根下；只给新增容器一张卡。六卡 FLUX 容器 ID 和启动时间始末相同，未暂停训练。
+
+**P0 corpus。** `p0-gluon/` 从真实 `PrimusTurboGroupedLinear` 原 Triton 叶子捕获了第三个分布 YAKK A43 的实际 offsets（16 专家、2048 逻辑行、2304 packed 行），并通过与原模块和独立 PyTorch 逐专家对照。另有真实 `PrimusTurboAttention` causal GQA（BF16 `[512,1,Q/KV=32/8,D=128]`）和 `PrimusTurboRMSNorm`（BF16 `[512,1,4096]`）的调度及独立 FP32 oracle；实际核名为 `gluon_attn_fwd_short_causal_classes.kd`、`rmsnorm_fwd_kernel.kd`。保留默认 AITER 依赖失败及 FlyDSL 拒绝 Hq/Hkv=4 的记录；把 Gluon 作为**显式选择的另一路径**，不补写失败，也不把它称为默认后端。这些是合成张量进入实际模块并捕获 runtime ABI/dispatch，不是训练流量，也尚未用 HEIR 替换 GQA 或 Norm。
+
+**P0 C4 诊断。** `p0-retry/`、`p0-extra/` 的 `counter_collection.csv` 使用相同 shape/输入，与原 Triton 叶子配对采集。首试 profiler 写只读工作目录失败，舍弃；复测在独立可写目录，不用 PMC replay 作正式时延。空专家 / skew 的 per-dispatch 中位数如下（计数在 dispatch 范围，不是某条指令的归因）：
+
+| 计数 | HEIR W2/C4 空专家 / skew | Triton 空专家 / skew |
+|---|---:|---:|
+| `SQ_INSTS_VMEM_RD` | 3.01M / 2.97M | 1.02M / 0.90M |
+| `SQ_INSTS_LDS` | 8.03M / 7.91M | 2.92M / 2.58M |
+| `TCC_READ_SECTORS_sum` | 189.6M / 185.6M | 47.9M / 41.6M |
+| `SQ_LDS_BANK_CONFLICT` | 20.07M / 19.78M | 0 / 0 |
+
+资源记录：HEIR 100 VGPR / 4 AccVGPR / 32 SGPR / 6144 B LDS、无 scratch；Triton 原始记录为 128 / 128 / 80 / 0 B LDS、无 scratch（`SQ_INSTS_LDS` 不等于 LDS 分配字节）。`SQ_WAIT_INST_ANY`/`SQ_WAIT_INST_LDS` 有原始记录，但 `SQ_WAIT_INST_VMEM` 未暴露、`SQ_LEVEL_WAVES` 返回零，不据此给出实际 occupancy 或 VM wait 主导结论。`p0-extra/debug.isa.txt` 由加 `-gline-tables-only` 重编得到，`.text` 与原 HSACO byte-for-byte 相同：`ga/gb` 的 vector loads 在 `0x1d14/0x1d40…0x1dc0`，`wv` 在 `0x1dcc/0x1dd0`，`sa/sb` 的 LDS stores 在 `0x1dd8/0x1de8…0x1e00`，`ra/rb` 的 LDS reads 在 `0x1cac…0x1ccc`。这些对应到同一符号的 PMC；没有 per-PC stall trace，不能把计数直接归因到这些地址。
+
+**P1 只改变现有调度。** `p1/` 的四行带旋转 LDS swizzle 通过数值 gate，但冲突计数位级相同，三组均无整调用收益，不保留此 knob。`p1-wave/` 改为 W4/C4、保持 B 的单 wave producer 与列复用不变；更多 wave 共享 B，适配行 tile 取 64，LDS 6144→8192 B。`p1-confirm/` 用仓库探针 `--columns 4 --waves 4` 重建，HSACO SHA 与首次 W4 相同，并以 W4 先于 W2 的反序确认。检查两轮、两臂各分布的逻辑输入/权重 SHA 与捕获的 offsets 相同。两臂各自交替比较真实 Primus/Triton；W2 与 W4 不是逐次交替对，所以报告两轮方向和范围。
+
+| 输入分布 | 整调用 μs：W2 → W4（正序 / 反序） | packed M：W2 → W4 |
+|---|---:|---:|
+| 空专家 / singleton | 460 → 448 / 464 → 450 | 2240 → 2432 |
+| skew | 440 → 422 / 453 → 416 | 2208 → 2432 |
+| YAKK A43 | 473 → 466 / 479 → 465 | 2304 → 2624 |
+
+空专家 / skew 各自的 VMEM read 指令数约降 **28% / 27%**（W4 两分布同 grid，观测均为 2.18M）。W4 增加 padded 行，而且 LDS bank-conflict counter 仍高；不宣称冲突被解决。均通过独立 oracle 和原模块，两轮 W4 的整调用改善约 **1.5–8.2%**，仍约为原 Triton 的 2×；只保留实验 probe 的 `--waves 4`，不升为全局默认、正式 campaign score 或机器证明。P0 的证据支持优先处理可量化的重复搬运；仍不足以批准双缓冲或原生 tail 的 schema 扩展。
+
 ## 正式结果
 
 历史产物根为 `/shared_nfs/zirui/code/.evox-evox/`。下表均引用 `gfx950-campaign-562aec7/` 下各 run 的 `trials/{0000,0003}/result.json`，时延为各自 graph-v1 调用中位数（μs）；完整试次见对应 `history.jsonl`。三轮均使用未合入当前 checkout 的 shared-node campaign clone，模块门关闭；它们不是独立盲测，不跨契约/环境比较分数。

@@ -17,6 +17,7 @@ from tile_view_judge import DEEPSEEK_V3_LENGTHS, check_group_owners, group_views
 
 # Same logical shape with a different distribution, not a captured training batch.
 SKEW = (0, 31, 1, 0, 641, 63, 0, 511, 17, 0, 255, 2, 64, 4, 0, 459)
+YAKK_A43 = (124, 79, 207, 105, 70, 59, 149, 56, 176, 155, 210, 68, 136, 138, 139, 177)
 
 
 def main():
@@ -93,7 +94,7 @@ def main():
         layer.weights.uniform_(-0.125, 0.125)
         weights_before = layer.weights.clone()
         weights_sha = sha256(weights_before.view(torch.uint8).cpu().numpy()).hexdigest()
-        for label, lengths in (("empty_expert", DEEPSEEK_V3_LENGTHS), ("skew", SKEW)):
+        for label, lengths in (("empty_expert", DEEPSEEK_V3_LENGTHS), ("skew", SKEW), ("yakk_a43", YAKK_A43)):
             # Only the operator inputs are synthetic. Capture the offsets actually passed to the selected leaf.
             d = out/label
             d.mkdir()
