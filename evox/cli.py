@@ -251,7 +251,7 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool, researc
         prompt += (f"\nFor the research step, use `swarm` with a list of distinct questions and the "
                    f"relevant judge artifact paths. Up to {researchers} read-only researchers will "
                    "work in parallel. Compare their evidence and send one hypothesis to the worker.")
-    extension = ROOT / ".pi" / "extensions" / "delegate.ts"
+    extension = ROOT / ".pi" / "delegate.ts"
     default = ("pi", "--approve", "--mode", "json", "--no-session", "--no-extensions",
                "-e", str(extension), "--tools", tools, "{prompt}")
     command = task.primary_command or default

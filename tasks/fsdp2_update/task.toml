@@ -1,0 +1,9 @@
+schema_version = 1
+name = "fsdp2_update"
+goal = "Improve two-rank Primus diffusion trainer throughput without changing the reduced gradient or AdamW update."
+repo = "../../../Primus"
+base = "462ae1552236ae7329d449e70c418ed8659e4a56"
+budget = 10
+timeout = 300
+writable = ["primus/backends/diffusion/trainers/base.py"]
+judge = ["python3", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", "{task_dir}/judge.py"]

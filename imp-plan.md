@@ -1,5 +1,7 @@
 # Evox 轻量改进计划
 
+本文只覆盖通用 campaign 与任务运营；编译器目标、证明边界及路线见 [ROCm 编译器主设计](rocm-compiler-plan.md)。
+
 状态：Phase 1 与 AgentX MI355X task/judge 已实现；真实 AgentX runner 与 GPU workload 尚未执行。
 
 ## 1. 目标

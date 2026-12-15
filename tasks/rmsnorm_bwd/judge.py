@@ -88,9 +88,9 @@ def main() -> int:
             timeout=600, check=False,
         )
     except subprocess.TimeoutExpired:
-        write(output, {"status": "resource_wait", "eligible": False, "score": None,
+        write(output, {"status": "error", "eligible": False, "score": None,
                        "metrics": {}, "checks": [], "artifacts": [],
-                       "profile": {"status": "resource_wait", "summary": "validation timed out"},
+                       "profile": {"status": "skipped", "summary": "validation timed out"},
                        "summary": "kernel-evals validation timed out"})
         return 0
     (artifacts / "validation.stdout.log").write_text(validation.stdout)
@@ -152,11 +152,12 @@ def main() -> int:
         profile = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
     write(artifacts / "profile.json", profile)
     if profile.get("status") != "ok" or profile.get("analysis_status") != "ok":
-        write(output, {"status": "resource_wait", "eligible": False, "score": None,
+        status = "resource_wait" if profile.get("status") == "resource_wait" else "error"
+        write(output, {"status": status, "eligible": False, "score": None,
                        "metrics": validation_result.get("run_level_metrics", {}),
                        "checks": [{"name": "kernel_evals", "passed": True}],
                        "artifacts": [str(validation_path), str(artifacts / "profile.json")],
-                       "profile": {"status": "resource_wait", "metrics": profile.get("metrics", {}),
+                       "profile": {"status": status, "metrics": profile.get("metrics", {}),
                                    "summary": profile.get("reason", "rocprof analysis unavailable")},
                        "summary": "correct result, but required ROCm profile is unavailable"})
         return 0

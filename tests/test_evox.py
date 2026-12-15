@@ -49,13 +49,15 @@ def test_builtin_task_is_inferred_from_problem():
     assert _task_path(None, "optimize rmsnorm_bwd on MI355X").parent.name == "rmsnorm_bwd"
 
 
-def test_default_primary_disables_extension_discovery(tmp_path, capsys):
+def test_default_primary_loads_only_campaign_extension(tmp_path, capsys):
     task = make_task(tmp_path)
     run_campaign(task, tmp_path / "dry-run", "optimize", dry_run=True)
     argv = json.loads(capsys.readouterr().out)["argv"]
-    assert argv[argv.index("--no-extensions") + 1:][:2] == [
-        "-e", str(Path(__file__).parents[1] / ".pi/extensions/delegate.ts")
-    ]
+    pi_dir = Path(__file__).parents[1] / ".pi"
+    extension = pi_dir / "delegate.ts"
+    assert extension.is_file()
+    assert not (pi_dir / "extensions/delegate.ts").exists()
+    assert argv[argv.index("--no-extensions") + 1:][:2] == ["-e", str(extension)]
 
 
 @pytest.mark.parametrize("width", [1, 3])

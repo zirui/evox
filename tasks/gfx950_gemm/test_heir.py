@@ -60,6 +60,41 @@ class PlanTests(unittest.TestCase):
                 if waves > 1:
                     self.assertEqual(source.count(f"if (w == {producer})"), 2*columns)
 
+    def test_explicit_views_share_dense_schedule(self):
+        self.geometry(2, (64, 32, 64), columns=2)
+        dense = emit(self.plan, self.shape)
+        viewed = emit(self.plan, self.shape, tile_views=[(32,0), (0,0)])
+        self.assertNotIn("const uint32_t* views", dense)
+        self.assertIn("m0=views[2u*blockIdx.y], w0=views[2u*blockIdx.y+1u]", viewed)
+        self.assertEqual(viewed.count("(w0 + n0 +"), 2)
+        self.assertEqual(viewed.split("// Independent single-instruction litmus")[1],
+                         dense.split("// Independent single-instruction litmus")[1])
+
+    def test_four_waves_share_b_with_tile_views(self):
+        self.geometry(4, (128,64,64), columns=4)
+        views = [(64,0), (0,0)]
+        self.assertEqual(check(self.plan, self.shape, tile_views=views)["lds_bytes"], 8192)
+        self.assertEqual(emit(self.plan, self.shape, tile_views=views).count("if (w == 0)"), 8)
+        self.ops["gb"]["waves"] = self.ops["sb"]["waves"] = [0,2]
+        with self.assertRaisesRegex(ValueError, "producer_collision"):
+            check(self.plan, self.shape, tile_views=views)
+
+    def test_tile_views_bounds_and_coverage(self):
+        self.geometry(2, (64,32,64))
+        bindings = {"A": {"shape": [64,64], "access": "read"},
+                    "W": {"shape": [96,64], "access": "read"},
+                    "C": {"shape": [64,32], "access": "write"}}
+        views = [(0,0), (32,64)]
+        check(self.plan, self.shape, bindings, tile_views=views)
+        # The task, not the compiler, owns logical expert identity.
+        check(self.plan, self.shape, bindings, tile_views=[(0,0), (32,32)])
+        for invalid in ([], [(0,0)], [(0,0),(0,64)], [(0,0),(31,64)], [(0,0),(32,65)],
+                        [(0,0),(32,-1)], [(False,0),(32,64)], [(0,0),(32,64,1)]):
+            with self.subTest(views=invalid), self.assertRaisesRegex(ValueError, "tile_views"):
+                emit(self.plan, self.shape, bindings, tile_views=invalid)
+        with self.assertRaisesRegex(ValueError, "tile_views: MFMA only"):
+            emit(COPY, (128,512), COPY_BUFFERS, tile_views=views)
+
     def test_unsupported_wave_count(self):
         for waves in (3, 8):
             self.plan["block"] = [64*waves, 1, 1]
