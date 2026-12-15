@@ -248,9 +248,14 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool, researc
     tools = "read,bash,delegate"
     if researchers > 1:
         tools += ",swarm"
-        prompt += (f"\nFor the research step, use `swarm` with a list of distinct questions and the "
-                   f"relevant judge artifact paths. Up to {researchers} read-only researchers will "
-                   "work in parallel. Compare their evidence and send one hypothesis to the worker.")
+        prompt += (f"\nFor each research step, use `swarm` with distinct seed questions citing "
+                   f"the relevant judge artifacts. Up to {researchers} read-only researchers "
+                   "share a queue and autonomously add, claim and report work. Wait for the phase "
+                   "to finish, read its unit reports, and send one evidence-backed hypothesis to "
+                   "the worker. Queue completion is not judge approval. Each phase starts a fresh "
+                   "queue tied to the current best trial; recheck any old question against current "
+                   "evidence before seeding it again. Do not repeatedly launch incomplete phases "
+                   "without a new justified question.")
     extension = ROOT / ".pi" / "delegate.ts"
     default = ("pi", "--approve", "--mode", "json", "--no-session", "--no-extensions",
                "-e", str(extension), "--tools", tools, "{prompt}")
@@ -264,6 +269,7 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool, researc
 
     env = {**os.environ, "EVOX_ROOT": str(ROOT), "EVOX_SOURCE_ROOT": str(ROOT),
            "EVOX_WORKTREE": state["worktree"], "EVOX_RESEARCHERS": str(researchers),
+           "EVOX_RUN_DIR": str(run_dir),
            "EVOX_EVAL_PREFIX": command_text([sys.executable, "-m", "evox", "eval", "--run", str(run_dir)])}
     with (run_dir / "agent.stdout.log").open("w") as stdout, (run_dir / "agent.stderr.log").open("w") as stderr:
         completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)

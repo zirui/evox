@@ -38,7 +38,11 @@ The Pi primary coordinates each trial. Only the worker edits the candidate; the 
 evox "Maximize the toy value" --task toy -n 3
 ```
 
-Inspired by [mini-swarm](https://github.com/Awayfaring/mini-swarm), `-n` sets the number of **read-only research slots**, not the number of writers. The primary submits a batch of distinct questions; the next free slot takes the next question. Reports return in question order. The primary picks one evidence-backed hypothesis for the worker, then evaluates it against the same shared trial budget. The queue is in memory for that batch only. Omitting `-n` (or using `-n 1`) keeps the original single-researcher workflow.
+Inspired by [mini-swarm](https://github.com/Awayfaring/mini-swarm), `-n` starts **read-only research peers**, not parallel writers. The primary seeds a `swarm` phase with distinct questions citing formal artifacts. Peers share a `research_queue`: `list`, `add`, `claim`, `complete`, and `release`. They discover follow-up questions, claim one unit at a time, and read each other's reports. Claims are atomic within the one Pi process; exiting peers release unfinished claims. No peer may edit the candidate, and the primary cannot start the writer or formal evaluation until all peers have stopped.
+
+Each phase uses a fresh queue bound to the current best trial. Its queue, ordered mutation log, unit reports, and final peer reports are saved under `<run>/research/<phase>/`. These are research artifacts, **not correctness or score verdicts**; `complete` means investigated. The primary reads the reports, picks one evidence-backed hypothesis for the single worker, and invokes the same task judge and shared trial budget. Old questions must be checked against current evidence before they are seeded again.
+
+A phase defaults to 300 seconds and 20 turns per peer; the `swarm` tool can set `timeout` (1–3600 seconds) and `maxTurns` (1–100). There are at most 32 units per phase. Timeout, failure, and cancellation preserve completed reports and release unfinished claims; peers with no worthwhile work exit instead of polling. Cancellation is cooperative, not a process-kill guarantee: slow setup or providers can delay settlement. Phase status distinguishes complete, incomplete, error, timeout, and cancelled. Files are an audit trail, not automatic crash recovery: a killed Pi process can leave claims recorded, and the next invocation starts a new phase. Peers run directly through the in-process SDK; their audit trail is the queue/events/report files, not Pi nested-tool records, and Evox does not aggregate peer model usage. This is a research swarm, not a shared-checkout writer swarm or a cross-process queue service. Omitting `-n` (or using `-n 1`) keeps the original single-researcher workflow.
 
 ![Domain references inform the agent team. The task judge evaluates each candidate, and trial memory feeds the next experiment.](docs/agent-loop.svg)
 
@@ -144,6 +148,7 @@ The [gfx950 HEIR prototype](tasks/gfx950_gemm/task.md) lowers hardware-explicit 
   summary.md
   agent.stdout.log
   agent.stderr.log
+  research/0001/{queue.json,events.jsonl,unit-1.md,researcher-1.md}
   worktree/
   trials/0000/{result.json,stdout.log,stderr.log,diff.patch,candidate.sha256}
   trials/0001/<task-owned profile artifacts>
