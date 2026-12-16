@@ -1,0 +1,31 @@
+{
+  "scope":"Real SGLang LayerDoneCounter capture for BF16 MLA prefix-commit and decode on distinct streams; synthetic inputs, compile-only mutations",
+  "capture_sha256":"1257c1e5f5d88ca2364e616e957c1ecf64a89c2578a93d514fb570d99bec1f70",
+  "baseline":{
+    "heir.py":"12e2dbc028cbcea58028770d1fcfe8037507fb12b583f3e3dd8bebb2d173d002",
+    "row_ir.py":"4af2f2661dce4ed59ee258e63992524400a1e5e6f632d4f48d61eac7d4683f17"
+  },
+  "cases":[
+    {"id":"handoff-first-slot","family":"mla_handoff","split":"development","anchor":"capture/results/development","passes":true,"previously_expressible":false,"unsupported_diagnostic":"unsupported_ir: op=kv_handoff",
+     "shape":[3,16,12,16],"waves":2,"offsets":[0,3,6,7],"indices":[5,1,7,5,9,3,2],"last":[4,16,10],
+     "before":[34,47,10],"commit":[2,1,0],"loc":[[114,115,80],[63,114,0],[80,81,82]],
+     "handoff":[["write","producer",0,0,null],["record","producer",0,0,0],["wait","consumer",0,0,0],["read","consumer",0,0,null]],
+     "launch":{"grid":[9,1,1],"block":[128,1,1],"write_slots":[114,115,0,63,0,0,0,0,0],
+               "handoff":{"producer":"producer","consumer":"consumer","layer":0,"epoch":0,"slot":0}}},
+    {"id":"handoff-reused-slot","family":"mla_handoff","split":"holdout","anchor":"capture/results/holdout","passes":true,"previously_expressible":false,"unsupported_diagnostic":"unsupported_ir: op=kv_handoff",
+     "shape":[4,16,16,16],"waves":2,"offsets":[0,2,6,8,9],"indices":[8,1,8,14,6,3,7,5,12],"last":[1,1,16,1],
+     "before":[16,47,32,0],"commit":[1,2,0,1],"loc":[[16,128,111],[111,48,192],[128,128,128],[192,48,3]],
+     "handoff":[["write","producer",0,3,null],["record","producer",0,3,0],["wait","consumer",0,3,0],["read","consumer",0,3,null]],
+     "launch":{"grid":[12,1,1],"block":[128,1,1],"write_slots":[16,0,0,111,48,0,0,0,0,192,0,0],
+               "handoff":{"producer":"producer","consumer":"consumer","layer":0,"epoch":3,"slot":0}}}
+  ],
+  "mutations":[
+    {"id":"handoff-missing-wait","base":"handoff-first-slot","handoff":[["write","producer",0,0,null],["record","producer",0,0,0],["read","consumer",0,0,null]],"diagnostic":"handoff_view: op=kv_handoff expected write -> record -> wait -> read"},
+    {"id":"handoff-record-on-reader","base":"handoff-first-slot","handoff":[["write","producer",0,0,null],["record","consumer",0,0,0],["wait","consumer",0,0,0],["read","consumer",0,0,null]],"diagnostic":"handoff_view: op=record wrong producer stream"},
+    {"id":"handoff-stale-epoch-same-slot","base":"handoff-reused-slot","handoff":[["write","producer",0,0,null],["record","producer",0,0,0],["wait","consumer",0,3,0],["read","consumer",0,3,null]],"diagnostic":"handoff_view: op=wait event token differs from record"},
+    {"id":"handoff-wrong-slot","base":"handoff-reused-slot","handoff":[["write","producer",0,3,null],["record","producer",0,3,0],["wait","consumer",0,3,1],["read","consumer",0,3,null]],"diagnostic":"handoff_view: op=wait event token differs from record"},
+    {"id":"handoff-wrong-layer","base":"handoff-reused-slot","handoff":[["write","producer",0,3,null],["record","producer",0,3,0],["wait","consumer",1,3,0],["read","consumer",0,3,null]],"diagnostic":"handoff_view: op=wait layer/epoch differs from read"},
+    {"id":"handoff-wait-on-writer","base":"handoff-reused-slot","handoff":[["write","producer",0,3,null],["record","producer",0,3,0],["wait","producer",0,3,0],["read","consumer",0,3,null]],"diagnostic":"handoff_view: op=wait wrong consumer stream"},
+    {"id":"handoff-decode-before-wait","base":"handoff-reused-slot","handoff":[["write","producer",0,3,null],["record","producer",0,3,0],["read","consumer",0,3,null],["wait","consumer",0,3,0]],"diagnostic":"handoff_view: op=kv_handoff expected write -> record -> wait -> read"}
+  ]
+}

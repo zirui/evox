@@ -102,6 +102,119 @@ C4 仍约慢原模块 2.0–2.1×；C4 建表/pack/unpack 的分段中位数分�
 
 空专家 / skew 各自的 VMEM read 指令数约降 **28% / 27%**（W4 两分布同 grid，观测均为 2.18M）。W4 增加 padded 行，而且 LDS bank-conflict counter 仍高；不宣称冲突被解决。均通过独立 oracle 和原模块，两轮 W4 的整调用改善约 **1.5–8.2%**，仍约为原 Triton 的 2×；只保留实验 probe 的 `--waves 4`，不升为全局默认、正式 campaign score 或机器证明。P0 的证据支持优先处理可量化的重复搬运；仍不足以批准双缓冲或原生 tail 的 schema 扩展。
 
+<a id="primus-p2-p4"></a>
+
+## P2–P4：单卡 BF16 归约、训练梯度和 heldout 路由
+
+证据根：`/shared_nfs/zirui/jobs/evox-heir-p2p4.I7EZIp7U/`，CRS 113 card6 (`0003:00:03.0`)，沿用 P0 的 Primus/Megatron pin 和镜像。各成功目录的 `launch.sh`、`gpu.exit`、`flux-before.log` / `flux-after.log` 及两份 postflight 验证实际只开放一张卡，结束回到原 VRAM floor；六卡 FLUX 未暂停。`reconciled/` 保存最终 marker 与同进程 kernel CSV 核对结果及 SHA；这些是 standalone 探针，不进入正式 campaign、没有机器证明或模型吞吐结论。
+
+- **P2：有共同归约的两个 BF16 schedule。** [row_ir.py](row_ir.py) 用同一 FP32 wave shuffle 树和 workgroup LDS 合并降低 `square_sum → rms_scale`、`causal_prefix → dot_sum → online_max_sum`。仅支持有界操作序列；因果 GQA 一次处理一个 key，非 tiled 快路径。真实 Primus `PrimusTurboRMSNorm` 和 `PrimusTurboAttention` 只替换 operator seam，RMS H4096、GQA heads32/8×128；S=128/65，W=1/2，共 8 组，其各自参考及候选都通过独立 CPU FP32 oracle 转 BF16 后的 `rtol=atol=1e-2` 比较。`p2trace/` 保留生成 HIP、ELF、ISA、每组 plan 和 ROCTx/dispatch CSV。此前 Gluon 拒绝 B=2、一次 Gluon 参考 NaN、两次 Torch profiler 的缺失派发都保留原记录；合格观测使用 B=1 的 GQA，冻结同形状输入种子并改用 ROCprof marker 核对。不宣称参考缺陷已修复，也未覆盖 MLA、decode 或 paged KV。
+- **P3：BF16 grouped backward 首个切片。** [primus_grouped_backward_judge.py](primus_grouped_backward_judge.py) 在真实 grouped layer 的叶子接一个 task-local autograd adapter；forward 仍用原 Turbo。用已有 dense HEIR contraction 做 dgrad 和 wgrad，逐非空专家把变长 token 段打包 / pad 后派发；不是原生变 K。两个 4-expert、128×128 的小形状分布均含空专家和非齐长段。原模块及候选 dgrad/wgrad 对 dyadic CPU oracle **逐元素精确**；两次把 BF16 wgrad 转 FP32 加入预置 `main_grad`，核对了初值、空专家不变、且不重复返回 weight grad。`p3/` 为每个普通 backward 记录 6 次 `heir_gemm` 与原生 dgrad/变 K wgrad；不是 Megatron 原生 fused-wgrad、分布式训练、optimizer 或 FP8 验收。
+- **P4：冻结 heldout 及原路径回退。** `p4/` 的未见 S=73/B=2 RMSNorm、S=97/B=1 causal GQA 通过独立 oracle 并实际派发 HEIR；S=96/B=1 非因果 GQA 显式回退原 Gluon，两臂 kernel 名一致，没有 `heir_*`。因此只对这个三调用探针报告 2 个 HEIR、1 个 fallback。原参考标记范围设备时长总和 15.52 µs，其中 HEIR 覆盖的两例参考时间 9.60 µs，fallback 5.92 µs；不是模型覆盖率。两个 HEIR 试次设备侧约 **10.32 vs 3.16 µs**（RMSNorm）、**66.48 vs 6.44 µs**（GQA），仅是标记观测，不晋升也不改变默认后端。没有运行冻结全模型 recipe、比较固定搜索预算或提供吞吐结论；`model_coverage` 与 `model_throughput` 为 `null`。
+
+复现实验用根下 `p2trace/launch.sh`、`p3/launch.sh`、`p4/launch.sh` 和相应只读源目录。已有 CSV 可独立重放：`python3 tasks/gfx950_gemm/primus_probe_coverage.py RESULT_JSON TRACE_DIR NEW_REPORT_JSON`。正式 rollout 前先降低 P2 两条路径的核内开销，并分别补 MLA/paged、生产训练和目标低精度格式；不开启未验证或退化的替换。
+
+<a id="primus-llama32-production-baseline"></a>
+
+## Primus Llama 3.2 1B：完整 recipe 基线与 RMSNorm shadow
+
+证据根：`/shared_nfs/zirui/jobs/evox-heir-production.d3AKxfDO/`。所有观测都用 CRS 113 card6、单张 `0003:00:03.0` 的 MI355X，沿用 P2–P4 的 Primus/Megatron pin 与镜像。前后检与 FLUX 容器身份在各 run 单列保存；没有暂停六卡 FLUX。此次不改变默认后端或正式 campaign 资格。
+
+- **P2 降低单算子开销。** 同一 heldout ABI/oracle 下，`forward2/` 的 vec8/W2 RMSNorm 将 H4096、S512 从 11.04 降到 4.48 µs（原 Turbo 约 3.76 µs）；D128 causal GQA S512 的值依次为逐 key 1037.49、KV16 324.28、Q16/KV32 MFMA 128.24 µs（原 Gluon 约 34.96 µs），取各自 marker 的设备时长。MFMA plan 明确采用 **BF16 概率**，分母仍是 FP32；使用原 oracle/tolerance，不把结果外推到任意数值输入。`transpose/` 的 V 预转置在把拷贝计入后无收益，不保留。`d64/` 按 Llama 3.2 1B 的 32/8 heads、D64、H2048 跑过实际 Primus row probes；S512 causal HEIR 100.36 µs、Gluon 11.24 µs，仍不能晋升。Gluon 是该探针参考，不是下面训练 recipe 的默认 attention。
+- **P3 减少 dispatch。** `grad/` 的 `--batched` 用已检查的 tile views，把四个逻辑专家 one-shot pack，dgrad 和 wgrad 各调一次 HEIR。两组 backward 仍逐元素过同一 CPU oracle 及空专家 `main_grad` 不变检查；每个标记范围内的 `heir_gemm` 从 **6 → 2**，范围内设备时长约 **103 → 57–59 µs**（包括搬运）。仍固定物理 K，未验收原生变 K、生产 FP8 或 fused Megatron wgrad。
+- **P4 完整原生模型基线。** 从 pin 取得 Primus MI355X Llama 3.2 1B BF16 recipe，冻结 TP1、S512、micro/global batch 1、mock tokens、无 checkpoint 写入。`model3/` 完成 4 个训练 step，loss 有限、无跳步或 NaN iteration。初次容器 hostname rendezvous 失败，之后用 loopback；dataset helper 用 pin 的真实 `helpers.cpp` 在私有目录编译，没有 stub 或源码替换。原 profiler 只产生空 trace，不作覆盖依据。`model-trace/` 用 ROCprof 与真实 `train_step` marker 配对，后 3 步各 **1006** 个 GPU dispatch、每步设备时长求和 **29.54–29.55 ms**，其中 HEIR 为 0；详细分母与哈希见 `baseline-dispatches.json`。这是合成输入的完整**训练 recipe**，不是预训练权重质量/吞吐结论；设备时长之和不是 step wall time。
+- **P4 模型内 shadow。** `model-shadow/` 在相同训练 recipe 上仅对实际 `decoder.final_layernorm` 附加只读 probe。四个 `[512,1,2048]` 输入均各捕获一次 `heir_rms`、和真实 TE 输出的最大绝对误差均为 **0**；独立的 `shadow-dispatches.json` 核对同进程 marker 和派发。训练仍消费原生输出和原生 backward，融合 norm、其它 layer 和原 attention 未替换。这四个 shadow 调用**不计入生产覆盖率**。
+
+当前拿到了真实模型的覆盖分母和一个可定位的模型内正确性用例，不代表完成覆盖。尚无经过成对模型级性能/收敛验收的 HEIR 替换。先缩小 D64 attention 与 RMSNorm 的差距并补对应 backward，再对独立模型/分布做正式候选—原生配对；MLA/paged KV、生产 MoE 训练与低精度仍单独验收。
+
+<a id="primus-llama32-final-rms-pair"></a>
+
+## Primus Llama 3.2 1B：final RMSNorm 实际训练替换配对
+
+证据根：`/shared_nfs/zirui/jobs/evox-heir-llama-pair.G65Moxlb/`。仍用 CRS 113 card6、同一 pinned 镜像与 Primus/Megatron。沿用 Llama 3.2 1B TP1/BF16、S512、micro/global batch 1、mock tokens、四训练步且无 checkpoint 写入的 frozen recipe；两臂冻结配置、初始 final norm 权重、TE 扩展和 Megatron dataset helper SHA 一致。只替换实际 `decoder.final_layernorm`。训练**消费** HEIR forward 的输出，不再是 shadow；`save_inv_rms` 在原 vec8 归约中每行写一个 FP32 saved inverse RMS，backward 把它交给原生 TE `rmsnorm_bwd`，**不重算原生 forward、不新增 HEIR backward**。其他层、backward 和 optimizer 皆原样。该任务侧替换仅接受当前训练 ABI；默认仍走原生。
+
+- `preflight/check/result.json`：S512、S73 与零输入 S17 的 HEIR 输出、saved inverse 和 `dx/dw` 对原生 TE 均通过，梯度另对独立 CPU FP64 公式。saved inverse 最大绝对差 **2.38e-7**，`dx` **0.001953125**、`dw` **0**。候选加载这个已经核对的 HSACO，不从另一个未审计的编译结果替换。
+- `pair/`、`reverse/` 分别正序和反序运行原生/候选，均不采样，排除首步，仅报告三个热步的同步 `train_step` wall 中位数。每轮四步均有限、无跳步；候选四次 forward、四次原生 backward、零回退。两轮相同的最大 loss 差 **0.00024319**（门槛 `atol=0.001`）；grad norm 最大绝对差 **0.02216**，通过 `math.isclose(rel_tol=0.001, abs_tol=0.01)`。
+- `attest-exact/` 单独运行候选，用 ROCTx + ROCprof 核对四个 step 根区间及各自 forward/backward 子区间，每步根区间有且仅有一次 `heir_rms`，对应 backward 子区间派发原生 `rmsnorm_bwd_tuned_kernel` + `rmsnorm_bwd_finalize_tuned_kernel`。早期 `attest/` 的子区间混入前序异步 dispatch，仅保留原始记录；精确复测只改采样模式的区间前同步，不用于计时。
+
+| 顺序 | 原生热步 ms | 候选热步 ms | 候选 / 原生 |
+|---|---:|---:|---:|
+| 原生先 | 47.038 | 46.557 | 0.990 |
+| 候选先 | 49.400 | 47.802 | 0.968 |
+
+两轮均在 `1.05×` 小规模步时门内；样本量仅每臂三热步，**不声称模型提速或生产非退化结论**。可独立运行 `python3 tasks/gfx950_gemm/primus_model_rms_gate.py REFERENCE_JSON CANDIDATE_JSON PROFILED_CANDIDATE_JSON TRACE_DIR NEW_REPORT_JSON`；`checked/` 保留从原始证据重建的两份 gate。scope 仅一个 module，稳态 marker 下每步 1006 个 GPU dispatch 中替换一次 forward，**不是模型覆盖率或完整机器证明**。`production_eligible=false`：仍需独立输入/seed 与更长实际 recipe 复验、默认 fallback 审计。所有 run 只用 113 card6，结束回到原 VRAM floor，六卡 FLUX 身份不变。
+
+<a id="primus-final-rms-heldout"></a>
+
+## Final RMSNorm：独立 seed、较长 recipe 与形状回退
+
+证据根：`/shared_nfs/zirui/jobs/evox-heir-rms-qual.J5p1PBZ4/`。沿用相同 TE backward、已预检的 HEIR HSACO 与训练镜像，只用 CRS 113 card6。GPU 前后检、退出状态与 FLUX 容器身份分别归档；未暂停六卡 FLUX。本轮资格预先冻结 seed **8671**、S512 跑 16 步、S256 跑 4 步；`get_model` 核对的是实际 runtime 的 seed、seq length 和步数，不仅是 YAML 字段。门槛沿用 `loss atol=0.001`、`grad_norm rel_tol=0.001 / abs_tol=0.01`、热步时 `≤1.05×`，分别排除 4 / 1 个冷步。原生与候选的时间来自未采样配对，派发来自独立采样轮。
+
+| 验证 | 正确性 / 派发 | 原生 → 候选热步中位数 | 结论 |
+|---|---|---:|---|
+| S512，16 步 | 实际 16 次 HEIR forward、16 次 TE backward、零回退。loss 最大差 **0.00120258**；grad norm 最大差 **2.073208**，7 步超限，最大差在第 14 步。 | 44.934 → 45.526 ms | **数值门失败**；不晋升 |
+| S256，4 步 | 4 次形状回退，标记区间实际派发 TE `rmsnorm_fwd_tuned_kernel`，四个 step 全部无 HEIR kernel。loss 和 grad norm 对原生完全一致。 | 47.462 → 48.782 ms | 回退判定通过；这不是 HEIR 覆盖 |
+
+`checked/supported-gate.json`、`checked/fallback-gate.json` 由同进程 marker、实际 GPU CSV 和模型结果独立核对。`supported-attest/native-repeat/result.json` 的原生 A/A 在 16 步上逐步相同（loss、grad norm 最大差均 **0**）；HEIR 候选采样轮与未采样轮的数值也完全一致。这次拒绝不能用已观测的原生波动或 profiler 扰动解释；不把短步 pilot 的通过外推到独立 seed。
+
+`diagnostic/diagnostic/same-activation.json` 在**仍走原生训练**的 16 步里，对同一 `x/weight/eps/dy` 分别取原生和 HEIR 的 saved inverse RMS，再调用同一个 TE backward。诊断轮的训练 loss / grad norm 与原生逐步相同，没有把 shadow 值传给训练。在第 1 步，BF16 前向输出完全相同，但 **104/512** 个 inverse RMS 不同；只换 inverse RMS 已改变 **3/1,048,576** 个 `dx` 元素。整个诊断中 inverse RMS **16/16** 步有差、同 `dy` 的 `dx` **15/16** 步有差；BF16 前向输出也有 **5/16** 步不同。这定位了可独立复现的 forward 和 saved-state 数值差异；尚未证明两者分别对长序列 loss 差贡献多少。下一步在同激活 oracle 下对齐 native 归约/舍入，分别核对前向与 saved state，再用原门槛复跑。默认后端保持原生。
+
+<a id="cake-view-loop"></a>
+
+## CAKE 外循环首例：真实调用 → 共用 BF16 视图 → 编译器 A/B
+
+**冻结语料。** [cake_view_corpus.json](cake_view_corpus.json) 使用既有 MI355X 的 dense、DeepSeek-V3 形状 grouped（空专家 / YAKK A43）、D64 GQA 和 Llama final RMSNorm/row operator 证据。4 个开发案例和 4 个保留正例分别绑定已实测 HIP SHA 与 launch；6 个反例是在这些契约上做的 compile-only 变体，不是捕获的线上坏输入。保留集是未用于这个改动设计的归档形状，不是盲测模型流量。
+
+**可复用改动。** `heir.bf16_rows` 检查 packed BF16 相对地址范围、行窗口与向量对齐，同时用于基础 GEMM buffers、grouped W tile 和 `row_ir.bind_row` 的 Q/K/V/X/gamma/Y。`bind_row` 从受检运行时维度推导 launch；row 探针和 final-RMS 路径在 dispatch 前使用它。不改变候选 schema、数值、ISA 或 runtime fallback。相对字节范围假设 packed 布局及合法 base，绝不是绝对地址、alias、LDS 时序或机器码的证明。
+
+**裁判复用。** `python3 tasks/gfx950_gemm/cake_view_judge.py --baseline BASELINE_SOURCE --output NEW_REPORT_JSON` 对冻结的旧编译器与当前编译器分别跑 **14 个固定案例、每例一次候选判定**。8 个合法案例两臂均发射相同的历史 HIP，新绑定 launch 全匹配；旧版拒绝 2/6 个非法案例，新版拒绝 6/6，已有负例不退化。具体新增证据：`integer_range: op=dot_sum.load buffer=Q` 拒绝超过既定相对字节域的视图，`launch_view: op=causal_prefix` 拒绝零 KV heads 或不可整除的 GQA heads；grouped 的越界现在明确指到 `tile[0].load buffer=W`。旧版这里是**编译器没有这个 shape 绑定义务**，不表示旧探针绕过了自己的固定输入 guard，更未运行过这些反例。
+
+**实物复验。** 根 `/shared_nfs/zirui/jobs/evox-cake-view.ZkRY1hNC/` 保存旧编译器快照 `baseline/`、`source/ab.json` 与 `replay/`。新编译器同 MI355X/113 card6 重跑真实 Primus W4 grouped（空专家、偏斜、A43）、D64 两个 GQA 与 RMSNorm 形状，以及 saved-inverse/TE 梯度预检。grouped 三组独立 oracle 均通过；row 的 4 个 HEIR 与 1 个原生 fallback marker 均核对；saved-inverse 的 3 个预检用例均通过。三份新编译 row/preflight HSACO 的 `.text` 与各自历史 HSACO **逐字节相同**；grouped 重用已核对的历史 HSACO，并重验新 emitter 与归档 HIP 一致。负例不派发。六卡 FLUX 身份/启动时间始末相同，实验卡回到原 VRAM floor。
+
+这一轮通过的是**跨算子的编译器准入改进**，不宣称 GPU 提速、自动 agent 搜索、通用 ISA 证明或生产覆盖。下一轮在实际 decode/MLA capture 上重复相同流程，先检验现有有界 view 能否承载真实页表约束；只有看到第一条缺口，才提新原语。
+
+<a id="cake-mla-pages-loop"></a>
+
+## CAKE 外循环第二例：MLA decode 的只读 CSR 页与尾页
+
+证据根 `/shared_nfs/zirui/jobs/evox-cake-mla.hLnAgKxU/`。CRS 113 card6 (`0003:00:03.0`)，使用已安装的 SGLang 镜像 `sha256:5cf238f4d179aa4bb600305f4a7ca78ba0e376fdf3abaa230e4a10f876eade16` 中的 AITER `0.1.29.dev156+g581579ab5.d20261129`。有效原生锚点是实际 `aiter.mla.mla_decode_fwd` 的 BF16 stage1 + stage2 派发；H16、Dqk576、Dv512、一请求一 query，输入为冻结合成张量，**不是 SGLang 或 DeepSeek 模型流量**。
+
+**先冻结原生证据。** `capture-token/native/result.json` 记录原生 page-size=1 的真实 CSR、Q/KV SHA、算子源码 SHA 和实际 kernel trace，文件摘要由 [cake_mla_corpus.json](cake_mla_corpus.json) 固定。开发 `[35,48,9]`、保留 `[17,63,32,1]` 包含乱序物理页、跨请求共享只读前缀，以及短尾（无效尾行以有限非零值填充）。原生 P1 CSR 是由同一份物理 KV 只做 `view` 并展开有效 token 索引，不搬运 KV；HEIR 用同一数据的 16-token 页表示，不把失败的原生多 token 页纳入正例。`capture-prebuilt/`、`capture-p64/` 保留直接把 page-size 16/64 传给该 AITER wrapper 的数值不匹配；未据此断言全版本都不支持页。首次外部 ROCprof 有 LLVM 初始化冲突；首次内部 profiler 启动遇到了只读镜像 JIT 缓存复制满 tmpfs。成功轮用该镜像已有 `.so` 的只读链接与 Torch kernel trace，不替换原生实现。
+
+**只补页语义。** `row_ir.bind_paged_mla` 给现有 `bf16_rows` 增加 CSR 边界、只读页号、非空历史和最后一页有效行数；每段仍由同一个物理 BF16 范围检查器验证。页可复用，不要求页号单调。`paged_prefix` 只改变现有 row schedule 的访问下标和 512 列输出，仍用同一个 online max/sum 和 FP32 wave/workgroup 归约。不检查设备上的 cache allocator、append、eviction、跨 stream 同步或页表生命周期；当前 device 表由已核对的主机 metadata 创建且只读，不接受任意设备页表。
+
+**固定预算 A/B 与实际回放。** `python3 tasks/gfx950_gemm/cake_view_judge.py --baseline BASELINE --corpus tasks/gfx950_gemm/cake_mla_corpus.json --output NEW_REPORT_JSON` 对两版各跑 8 个案例。旧版把两例都报告为 `unsupported_ir`（不会表示），不是本来能运行却错判。新版准入 2/2，6/6 非法负控在绑定阶段有定位地拒绝，如 `op=paged_prefix.load req=3 slot=8 buffer=KV`；负例均未派发。上一轮 14-case 裁判也重跑通过。`replay-bound/mla/result.json` 是 [cake_mla_judge.py](cake_mla_judge.py) 核对同份捕获数据和 A/B 表后实机回放：每个 fixture 正好一次 `heir_mla`，两例均过独立 FP64 oracle 与原生 GPU 对照，最大绝对误差 **0.00012207 / 0.00001526**。`replay/` 与 `replay-bound/` 的 HEIR HIP/HSACO/ISA SHA 相同。
+
+单次合法调用 trace 设备时长求和约 **68 / 87 µs**（HEIR），同逻辑 token 的原生约 **16 / 15 µs**，不升级或宣称性能收益。尚未包括生产 decode 分流、多 query、FP8、分片、cache 写入或机器码证明；不改默认。实验仅用 113 card6，结束回到原 VRAM floor，六卡 FLUX 未停训，原容器身份未变。
+
+<a id="cake-mla-kvcommit-loop"></a>
+
+## CAKE 外循环第三例：SGLang MLA 前缀提交 → decode
+
+证据根 `/shared_nfs/zirui/jobs/evox-cake-kvcommit.whNwA5bj/`，沿用上轮 SGLang/AITER 镜像与 CRS 113 card6。先在 `capture-frozen/` 用真实 `MLATokenToKVPool.set_mla_kv_buffer_prefix_valid` 捕获 `set_mla_kv_buffer_kernel`，然后用原生 AITER token-page MLA 读取同一 KV。开发/保留用例都含共享旧前缀、提交长度不一和未提交位置的重复 slot；保留集还含跨页提交及从空历史写入第一个 token。输入是冻结合成 BF16，不是 serving 请求。完整 cache 通过独立逐字节 oracle，捕获的 input/cache SHA、物理 slot、页表和原生函数源码 SHA 随 corpus 冻结。
+
+[绑定改动](row_ir.py) 只增加 `prefix_commit`：在已有 CSR 读视图上，提交的 token 必须对应 `before → after` 新增的逻辑后缀，且物理 slot 有界、非零、全局唯一、不覆盖**已提供的**任何请求的旧前缀；未提交的 suffix 归零为跳过，不参与所有权。写 kernel 只按受检 slot 拼接 BF16 latent/RoPE 字节；读 kernel 复用上一轮的 `paged_prefix` 和原 online max/sum，发射 HIP SHA 不变。主机持有不可变 metadata，验证仅限同一层、单设备与同一 stream；不建 allocator 或通用 cache runtime。
+
+[cake_kvcommit_corpus.json](cake_kvcommit_corpus.json) + 同一个 `cake_view_judge.py --baseline BASELINE --corpus ... --output NEW_REPORT_JSON` 做 **9 个固定案例/臂**：旧版 2 个合法案例皆 unsupported，新版准入 2/2，7/7 变体定位拒绝（草稿超长、保留 slot、错尾位置、写共享旧前缀、重复 writer、after 不一致、物理池越界）。例如 `op=prefix_commit.store req=3 draft_row=0 slot=16 duplicate active writer`。旧的 14-case 普通视图和 8-case 只读 MLA 裁判仍通过。负例不派发。
+
+[实机回放](cake_mla_commit_judge.py) `replay/results/result.json` 校验两份编译源都来自 A/B 的通过项、输入来自冻结捕获、写后 cache SHA 匹配原生，并与独立缓存 oracle 逐元素比较 BF16 位。两 case 都观察到 `heir_mla_commit` 完成后**同 device / 同 stream**的 `heir_mla`，写读之间无主机同步；原生链路也满足相同事件顺序。Cache 与原生/独立 oracle **逐字节相同**，decode 对原生和 FP64 oracle 均通过，最大绝对误差 **6.10e-5 / 1.22e-4**。单次 trace 设备时长求和原生约 **29–30 µs**、HEIR **120–122 µs**，不宣称收益或替换默认路径。GPU 前后检和退出状态均正常，card6 恢复原基线，六卡 FLUX 容器身份未变。
+
+结论仅是这个边界内的 **write → read 组合**。还未绑定 CUDA Graph 中可变设备页表、线程间/跨 stream 发布、跨 rank DCP ownership、eviction/回收或分页 decode 的性能资格；未运行完整 serving 模型，不是生产覆盖或 Lean 机器码证明。
+
+<a id="cake-mla-handoff-loop"></a>
+
+## CAKE 外循环第四例：SGLang 跨 stream 发布与 event 槽位重用
+
+证据根 `/shared_nfs/zirui/jobs/evox-cake-handoff.3fxwBRpn/`，沿用上轮 SGLang/AITER 镜像和 CRS 113 card6。实际运行 SGLang `LayerDoneCounter`：producer 完成 KV 写入后调用 `LayerLoadingEvent.complete(0)`；consumer 从注册了 counter 的 `MLATokenToKVPool.get_key_buffer(0)` 获取 cache，原生函数在当前 stream 执行 wait，然后才提交 decode。用的是该 runtime 的发布 API，**不是完整 HiCache offload/回收流程**。`capture/` 冻结原生 trace、逻辑输入、cache SHA 和 counter 源码 SHA。开发集第 0 代使用槽 0；保留集在同一个 counter 上走 `0 → 1 → 2 → 0`，第 3 代重录相同的 event 对象。同一代内写后到读前没有主机同步；不同代之间同步完成以控制实验，不验证并发回收。
+
+`row_ir.check_kv_handoff` 只验证一个明确的跨 stream 边：`write → record → wait → read`。record/wait 必须分别由写方/读方 stream 执行，而且匹配同一个 `(layer, epoch, slot)`；仅 slot 相同不够。回放在提交前核对实际 counter 的槽位、consumer、layer 和 epoch。没有把事件变成新的 GPU primitive，没有增加调度器，也没有改变 append/decode C++。
+
+[cake_handoff_corpus.json](cake_handoff_corpus.json) 与原裁判 `cake_view_judge.py --baseline BASELINE --corpus ... --output NEW_REPORT_JSON` 对两版各跑 **9** 项。旧版能表达同流写读，但没有跨流交接语义；新版准入两个实测锚点，**7/7** 个 compile-only 负例拒绝，包括缺 wait、同槽旧代、错 layer/slot、错 stream 与先读后 wait。前三轮 14/8/9-case 裁判也继续通过。负例未派发。
+
+`replay/` 中原生和 HEIR 两臂均捕获真实 `hipEventRecord` 与 `hipStreamWaitEvent`，分别处于标注的 publish/acquire 区间；两 kernel 位于**不同** GPU stream，写完成在读开始之前。主机关联由同一个真实 `LayerDoneCounter` 对象及槽位/epoch 核对建立，trace 不独立解析 event 句柄。两 case cache 与原生和独立 oracle 逐字节一致，HEIR decode 的最大绝对误差为 **6.10e-5 / 1.22e-4**。新 writer/reader HSACO 的 `.text` 与上一轮同流版逐字节一致，见 `isa-bytes.sha256`。退出/前后检正常，card6 恢复原基线，六卡 FLUX 未停训。
+
+范围仍为一个真实 runtime event API、固定 BF16 synthetic fixture、单设备和在不同代之间受控的 reuse。没有生产覆盖、性能晋升或 ROCm event/内存模型证明；仍未绑定 DCP、多 writer、跨代重叠回收或任意可变设备表。
+
 ## 正式结果
 
 历史产物根为 `/shared_nfs/zirui/code/.evox-evox/`。下表均引用 `gfx950-campaign-562aec7/` 下各 run 的 `trials/{0000,0003}/result.json`，时延为各自 graph-v1 调用中位数（μs）；完整试次见对应 `history.jsonl`。三轮均使用未合入当前 checkout 的 shared-node campaign clone，模块门关闭；它们不是独立盲测，不跨契约/环境比较分数。

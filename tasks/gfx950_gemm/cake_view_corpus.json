@@ -1,0 +1,25 @@
+{
+  "scope": "MI355X/gfx950 BF16; one compiler attempt per frozen case; positive cases replay historical operator artifacts, negatives are compile-only mutations",
+  "baseline": {
+    "heir.py": "8fad52496aecf8af8e359e4c69822cb0e3e78ee0ecea62bf2f7146fc7722023f",
+    "row_ir.py": "058fd31b66355b7bee1e93290c405915c02016ce6cbbab72220cac174536fd40"
+  },
+  "cases": [
+    {"id":"dense-fixed","launch":{"grid":[32,4,1],"block":[128,1,1]},"family":"dense","split":"development","shape":[128,512,512],"waves":2,"columns":1,"passes":true,"source_sha256":"aeb22affa9dd2ab9bf3b8b6aef5f7ceaa633836424c6b45670a81b1656f6453b","anchor":"tile-view-mi355x/dense_fixed"},
+    {"id":"grouped-empty-expert","launch":{"grid":[112,38,1],"block":[256,1,1]},"family":"grouped","split":"development","shape":[2432,7168,2048],"waves":4,"columns":4,"lengths":[127,0,1,129,255,257,63,65,31,33,64,128,256,111,221,307],"passes":true,"source_sha256":"561857355a1c90feef1831b8522ca193421d07ceb76c379f6e306520c157fa7e","anchor":"primus-p0-p1/W4/empty_expert"},
+    {"id":"llama-gqa","launch":{"grid":[32,32,1],"block":[64,1,1]},"family":"gqa","split":"development","shape":[1,512,32,8],"waves":1,"width":64,"passes":true,"source_sha256":"499b7cda1d75553c12847377d93b139016fd7107cdcbb2bbc6255e9181a772b2","anchor":"primus-llama32-production-baseline/d64/S512"},
+    {"id":"llama-training-rms","launch":{"grid":[512,1,1],"block":[128,1,1]},"family":"rms","split":"development","shape":[512],"waves":2,"width":2048,"saved":true,"passes":true,"source_sha256":"f705d12e36edaae212eb062b5b1ac646e608913ecc2955866f4187a39a9cb93d","anchor":"primus-llama32-final-rms-pair/preflight"},
+    {"id":"projection","launch":{"grid":[9,128,1],"block":[256,1,1]},"family":"dense","split":"holdout","shape":[8192,576,7168],"waves":4,"columns":4,"passes":true,"source_sha256":"8045804c21a163087e1c714a909ed919a932732f129dff2e751252601606bbdb","anchor":"formal graph-v1 projection/0003"},
+    {"id":"grouped-yakk-a43","launch":{"grid":[112,41,1],"block":[256,1,1]},"family":"grouped","split":"holdout","shape":[2624,7168,2048],"waves":4,"columns":4,"lengths":[124,79,207,105,70,59,149,56,176,155,210,68,136,138,139,177],"passes":true,"source_sha256":"561857355a1c90feef1831b8522ca193421d07ceb76c379f6e306520c157fa7e","anchor":"primus-p0-p1/W4/yakk_a43"},
+    {"id":"gqa-odd-tail","launch":{"grid":[7,32,1],"block":[64,1,1]},"family":"gqa","split":"holdout","shape":[1,97,32,8],"waves":1,"width":64,"passes":true,"source_sha256":"499b7cda1d75553c12847377d93b139016fd7107cdcbb2bbc6255e9181a772b2","anchor":"primus-llama32-production-baseline/d64/S97"},
+    {"id":"rms-batch-two","launch":{"grid":[146,1,1],"block":[64,1,1]},"family":"rms","split":"holdout","shape":[146],"waves":1,"width":2048,"passes":true,"source_sha256":"dfc22440e9af0c82791d69fbc02dd5563ea3d9e06211d2069e73bafe477cb9b8","anchor":"primus-llama32-production-baseline/d64/S73/B2"}
+  ],
+  "mutations": [
+    {"id":"gqa-no-kv-head","base":"llama-gqa","shape":[1,512,32,0],"diagnostic":"launch_view: op=causal_prefix"},
+    {"id":"grouped-past-w","base":"grouped-empty-expert","weight_row":114688,"diagnostic":"tile_views: op=tile[0].load buffer=W"},
+    {"id":"gqa-indivisible-heads","base":"gqa-odd-tail","shape":[1,97,31,8],"diagnostic":"launch_view: op=causal_prefix"},
+    {"id":"gqa-byte-overflow","base":"gqa-odd-tail","shape":[16,65536,32,8],"diagnostic":"integer_range: op=dot_sum.load buffer=Q"},
+    {"id":"rms-empty-launch","base":"rms-batch-two","shape":[0],"diagnostic":"launch_view: op=square_sum"},
+    {"id":"grouped-partial-weight","base":"grouped-yakk-a43","weight_row":107521,"diagnostic":"tile_views: op=tile[0].load buffer=W"}
+  ]
+}

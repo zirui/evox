@@ -19,6 +19,19 @@ def require(condition, code, detail):
         raise ValueError(f"{code}: {detail}")
 
 
+def bf16_rows(buffer, shape, start, count, width, *, op, vector=1, code="buffer_view"):
+    """Half-open byte bound of a leading-column view of a packed BF16 allocation."""
+    detail = f"op={op} buffer={buffer} shape={shape} start={start} rows={count} width={width} vector={vector}"
+    require(type(shape) in (list,tuple) and len(shape)==2
+            and all(type(x) is int and x>0 for x in shape), code, detail)
+    nr, stride = shape
+    require(2*nr*stride < 2**32, "integer_range", detail)
+    require(all(type(x) is int for x in (start,count,width,vector)) and 0<=start<nr
+            and 0<count<=nr-start and 0<width<=stride, code, detail)
+    require(vector in (1,8) and stride%vector==width%vector==0, code, detail)
+    return [2*start*stride, 2*((start+count-1)*stride+width)]
+
+
 def keys(obj, expected, where):
     require(type(obj) is dict and set(obj) == set(expected), "schema", where)
 
@@ -92,7 +105,8 @@ def check(plan, kernel_shape, buffers=None, *, tile_views=None):
     for name, desc in buffers.items():
         keys(desc, {"shape", "access"}, "buffer")
         require(name.isidentifier() and desc["access"] in ("read", "write") and len(desc["shape"]) == 2 and all(type(x) is int and x > 0 for x in desc["shape"]), "schema", "buffer binding")
-        require(2*desc["shape"][0]*desc["shape"][1] < 2**32, "integer_range", "global byte extent")
+        nr, stride = desc["shape"]
+        bf16_rows(name,desc["shape"],0,nr,stride,op="bind")
     M, K = next(desc["shape"] for desc in buffers.values() if desc["access"] == "read")
     block = plan["block"]
     require(type(block) is list and len(block) == 3 and all(type(x) is int for x in block)
@@ -121,10 +135,10 @@ def check(plan, kernel_shape, buffers=None, *, tile_views=None):
                 and buffers["C"]["shape"] == [M, N] and buffers["W"]["shape"][1] == K,
                 "tile_views", "packed A/W/C bindings")
         require(type(tile_views) is list and len(tile_views) == M//rows, "tile_views", "one view per block Y")
-        for view in tile_views:
+        for i,view in enumerate(tile_views):
             require(type(view) in (list, tuple) and len(view) == 2 and all(type(x) is int for x in view),
-                    "tile_views", "expected [packed_row, weight_row]")
-            require(0 <= view[1] <= buffers["W"]["shape"][0] - N, "tile_views", "weight rows out of bounds")
+                    "tile_views", f"op=tile[{i}] expected [packed_row, weight_row]")
+            bf16_rows("W",buffers["W"]["shape"],view[1],N,K,op=f"tile[{i}].load",vector=8,code="tile_views")
         require(sorted(view[0] for view in tile_views) == list(range(0, M, rows)),
                 "tile_views", "packed rows must exactly partition A/C into tiles")
         weight_origin = max(view[1] for view in tile_views)
