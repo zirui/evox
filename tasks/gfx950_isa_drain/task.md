@@ -1,0 +1,7 @@
+# gfx950 sealed VM drain pair
+
+Edit only `drain.s`. The two instructions replace a reviewed consecutive pair in the archived HEIR copy code object. Control may enter at either slot: keep a full VM drain in the second slot. No labels, directives, new operands, ABI edits or arbitrary code. The task builds the actual fragment using LLVM, proves the two-entry drain property with Lean, and checks the sealed bytes before it dispatches the exact approved ELF. Read failed judge summaries and their assembler/proof logs before proposing another edit. Invoke the printed `evox eval` command by itself: the primary already runs in the candidate worktree. Deliberate negative controls go through the judge only, never directly to the device.
+
+The judge compares all BF16 bit patterns, the input and output guards, and identical-event timing on development `[128,512]` and held-out `[160,512]`. Timing differences smaller than 5% score as a tie. This is an experimental ISA subset, not whole-kernel machine verification or production promotion.
+
+Operator prerequisites: mount the pinned archived copy artifact directory (`plan.json`, `kernel.hip.cpp`, `kernel.hsaco`), pinned Linux Lean 4.24.0, and one isolated MI355X; set `HEIR_ISA_PARENT`, `HEIR_ISA_LEAN` and `HEIR_ISA_PCI`. The prepared runtime needs `pyelftools`, ROCm Torch and LLVM tools. Do not use a login node or change GPU allocation from the judge.

@@ -9,10 +9,10 @@
 ```text
 冻结的算子规格 / 输入域 / 数值与 launch 契约
   → agent 写 HEIR → checker + Lean IR 义务 → 确定性 lowering
-  → 最终 HSACO → Lean 检查限定的机器语义（已有 copy 局部；完整 IR 对应待实现）
+  → 最终 HSACO → Lean 检查限定的机器语义（copy 局部、sealed drain、grouped LDS 窗口）
   → 独立 oracle、实测计时与 profile → 下一轮 HEIR 搜索
                         ↑
-         受控 ISA 路径（待实现；同一契约、验证和计时）
+         受控 ISA 路径（已接入实验任务；同一契约、验证和计时）
 ```
 
 - **内循环**只改候选。Evox 管通用试次与记录，一个 Pi primary、一个 writer；任务 judge 独占正确性、score 和 profile。ROCm/Lean 逻辑留在 task，不进 Evox core。
@@ -23,9 +23,9 @@
 
 | 边界 | 已实现 | 不能由此声称 |
 |---|---|---|
-| HEIR / lowering | MI355X/gfx950/wave64；schema6 JSON 显式表达 wave 参与、向量搬运、LDS 布局、零等待与 publish/retire。固定 BF16 NT MFMA 家族及独立的位保持 copy；HIP/inline asm→LLVM→HSACO。 | 通用硬件 schedule 语言；双缓冲、原生 masked tails、任意指令或直接 ISA 候选。物理寄存器和最终排程仍交给 LLVM。逻辑 tails 由任务侧 pad/copy/crop。 |
+| HEIR / lowering | MI355X/gfx950/wave64；schema6 JSON 显式表达 wave 参与、向量搬运、LDS 布局、零等待与 publish/retire。固定 BF16 NT MFMA 家族及独立的位保持 copy；HIP/inline asm→LLVM→HSACO。受控两槽可由直接 ISA 源码替换，ABI 与窗外字节封闭。 | 通用硬件 schedule 语言；双缓冲、原生 masked tails 或任意 ISA。物理寄存器和最终排程仍交给 LLVM。逻辑 tails 由任务侧 pad/copy/crop。 |
 | Lean | 对实际 plan 生成并核验地址/对齐、布局、ownership/coverage、K 分区等绑定；同步结论在给定的 issue/completion、zero-drain、workgroup barrier 和迭代前提下成立。审计 Lean 公理并运行正负例。 | 真实 GPU 满足这些前提；最终指令保留了访存、同步和数值语义；完整死锁自由、race freedom、GEMM 浮点语义或 adapter 组合正确性。 |
-| 最终产物 / 实机 | 保存并关联 HSACO、反汇编、metadata 和 Lean 记录；加载所记录的 ELF。ISA gate 只查助记符是否存在。实机用独立 PyTorch oracle、边界/取消误差用例、MFMA litmus、交替 graph 计时和 dispatch trace；已有有限 Turbo/Primus 推理层验收。 | 对任意合法输入的正确性、训练/全模型加速、或 schedule→机器指令→硬件瓶颈的因果定位。当前 `machine_verified=false`。 |
+| 最终产物 / 实机 | 保存并关联 HSACO、反汇编、metadata 和 Lean 记录；加载所记录的 ELF。GEMM 主任务仍用助记符检查；受控 ISA 任务另锁定 parent、entry 和 offset，并核验证书。实机用独立 PyTorch oracle、边界/取消误差用例、MFMA litmus、交替 graph 计时和 dispatch trace；已有有限 Turbo/Primus 推理层验收。 | 对任意合法输入的正确性、训练/全模型加速、或 schedule→机器指令→硬件瓶颈的因果定位。当前 `machine_verified=false`。 |
 | 搜索 | 历史 campaign clone 已跑成 plan-only 自主内循环，在各自契约改善 seed；两个模型来源 shape 的 best 仍比 Turbo 慢约 4.2–4.3 倍。 | 这些 shared-node 结果不是当前 launcher 的重跑、不是对 Turbo 的胜利，也不是盲 holdout 或一次 compiler 外循环。 |
 
 关键断点在 **Lean 证明的 plan 和实际执行的机器码之间**。当前 judge 的助记符 smoke 仍不区分等待类别。独立的 [copy-window 检查](tasks/gfx950_gemm/validation.md#copy-window-proof) 已从历史正式 HSACO 的实际字节证明一个 load→store 顺序窗口，并拒绝字节负控；不改变 judge eligibility 或 `machine_verified=false`。[Primus 表达审计](tasks/gfx950_gemm/validation.md#primus-expressibility) 也用实机归档和同哈希源码确认了两个缺口：逐 tile 的逻辑 buffer 绑定，以及跨迭代的 LDS 代际。前者已作为任务侧有界行视图实现，并通过 [MI355X 上的 dense 与 DeepSeek-V3 导出 grouped 用例](tasks/gfx950_gemm/validation.md#tile-view-mi355x)；不改 schema6 或现有 campaign 准入。[真实 Primus grouped ABI 配对](tasks/gfx950_gemm/validation.md#primus-grouped-abi) 已从逻辑输入经 pack/HEIR/unpack 接回原模块。既有 C4 列复用使测得整调用缩短约三成，但主核仍是最大阶段且慢于 Triton 整调用；先定位核内瓶颈，再决定是否为跨代 LDS 搬运扩 IR，不把差距预先归因于流水线。
@@ -49,6 +49,8 @@
 [首个完整模型分母](tasks/gfx950_gemm/validation.md#primus-llama32-production-baseline) 来自真实 Primus Llama 3.2 1B TP1/BF16 recipe；后 3 步每步 1006 次原生 GPU 派发。`decoder.final_layernorm` 先通过 HEIR shadow，随后完成[实际训练替换 pilot](tasks/gfx950_gemm/validation.md#primus-llama32-final-rms-pair)：训练消费 HEIR forward，原生 TE backward 复用保存的 FP32 inverse RMS；两轮通过限定数值、派发、步时门。只替换这个模块，不把 pilot 晋升为默认或生产覆盖。[独立 seed 的 16 步复验](tasks/gfx950_gemm/validation.md#primus-final-rms-heldout) 未通过原数值门，S256 的真实性能/派发回退检查通过。原生 A/A 逐步一致；同激活复现表明 saved inverse RMS 有细微偏差并可独立改变 TE 的 `dx`。下一门是对齐 forward 归约/舍入与 saved state，按原门槛复跑，不启用默认替换。
 
 [CAKE 外循环首例](tasks/gfx950_gemm/validation.md#cake-view-loop) 已完成：冻结 dense/grouped/GQA/RMSNorm 调用与保留集，提炼一个共用的 `bf16_rows`，两版同预算验证有效 HIP/launch 不变、非法绑定拒绝更完整，且在 GPU 复验真实调用与 `.text`。这是编译器准入改进，不是自动搜索或生产晋升。[第二轮 MLA decode](tasks/gfx950_gemm/validation.md#cake-mla-pages-loop) 已用原生 AITER token-page capture 复用同一 BF16 视图与 online max/sum，新增受检 CSR/尾页；两版固定语料、实机共享页与保留分布均验收。它只证明静态只读分页表达能力；[第三轮 SGLang KV prefix commit](tasks/gfx950_gemm/validation.md#cake-mla-kvcommit-loop) 已把同一页绑定用到真实写入 → decode：仅提交后缀写入、旧共享前缀与保留区不变、同一 stream 的写读派发可追溯。[第四轮跨 stream 发布](tasks/gfx950_gemm/validation.md#cake-mla-handoff-loop) 又用真实 SGLang `LayerDoneCounter` 复用了两份写/读二进制，限定 record/wait 的 layer/epoch/slot，实机验证了槽位绕回。仍只覆盖单设备、受控 event reuse；后续从真实 DCP ownership 或跨代重叠回收选一项，不从静态读写外推完整 serving 覆盖。
+
+[CAKE + ISA 的完整实验闭环](tasks/gfx950_gemm/validation.md#cake-direct-isa-loop) 已在 CRS 019/MI355X 验证：HEIR 生成的实际 ELF → 直接编写并组装 ISA → 封闭字节与 Lean 准入 → 同 oracle 实测开发/保留集 → 原生 Pi 读拒绝原因并提交下一候选。将其作为可重复扩展的入口，不把两槽编辑、局部机器证书或实验 task 等同于生产默认覆盖。Replay、编译器变更和生产晋升仍分别核对。
 
 每次只改一个由真实 kernel 暴露的能力；shape、dispatch 和 oracle 留在任务侧。不预建通用 dialect、成本模型或多后端层。
 

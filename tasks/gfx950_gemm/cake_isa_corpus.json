@@ -1,0 +1,18 @@
+{
+  "target":"gfx950",
+  "budget_per_site":2,
+  "scope":"controlled two-slot ISA editor; HEIR parent, same-byte assembly round trip and a certified edit, no arbitrary assembly or full-kernel ISA proof",
+  "sites":{
+    "copy":{"split":"development","parent_sha256":"f399d9cf4c4fa2e7b24e3648abacc584e11b0c9b5eb324f4ae0b7bf6d1d47592","source_sha256":"bb973cf1ac2fdee233878efca0fe887aec5866e735ed48a8027d16d6707a7dd3","entry":"heir_gemm","offset":100,"logical_shapes":[[128,512],[160,512]]},
+    "grouped":{"split":"holdout","parent_sha256":"9f6885a1770188a389ce15976d84f659837e3110d0f78562d8c69b99b0ba972c","entry":"heir_gemm","offset":972,"cases":["empty_expert","skew","yakk_a43"]}
+  },
+  "candidates":[
+    {"id":"roundtrip","assembly":["s_waitcnt vmcnt(0)","s_waitcnt vmcnt(0)"],"accepted":true,"byte_identical":true},
+    {"id":"coalesce","assembly":["s_nop 0","s_waitcnt vmcnt(0)"],"accepted":true,"byte_identical":false}
+  ],
+  "negative_controls":[
+    {"id":"wrong-counter","assembly":["s_waitcnt lgkmcnt(0)","s_nop 0"],"accepted":false},
+    {"id":"second-entry","assembly":["s_waitcnt vmcnt(0)","s_nop 0"],"accepted":false},
+    {"id":"outside-grammar","assembly":["s_branch 0","s_waitcnt vmcnt(0)"],"accepted":false}
+  ]
+}

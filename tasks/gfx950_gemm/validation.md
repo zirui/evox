@@ -215,6 +215,24 @@ C4 仍约慢原模块 2.0–2.1×；C4 建表/pack/unpack 的分段中位数分�
 
 范围仍为一个真实 runtime event API、固定 BF16 synthetic fixture、单设备和在不同代之间受控的 reuse。没有生产覆盖、性能晋升或 ROCm event/内存模型证明；仍未绑定 DCP、多 writer、跨代重叠回收或任意可变设备表。
 
+<a id="cake-direct-isa-loop"></a>
+
+## ROCm CAKE + ISA：真实编译器外循环与原生 Pi campaign
+
+证据根 `/shared_nfs/zirui/jobs/evox-cake-isa.MgmDNZhk/`，CRS **019** card6 (`0003:00:03.0`)，gfx950/MI355X、镜像 `sha256:725f5efc888c852740ad08ac6c6b1f7048b9a74b16cb40d0f5b746c5e6efe0d4`、pin 的 Linux Lean 4.24.0。沿用先前由实际 HEIR 产生及通过 device oracle 的 copy 和 Primus grouped W2/C4 parents。019 的 0–5 卡始终由原六卡 FLUX 容器使用；只开放一张卡的新容器逐次退出，card6 回到原 raw VRAM floor，未停止、重启或改动 FLUX。
+
+**真实缺口 → 可编辑 ISA。** copy 与 grouped 的实际 HSACO 均有两条连续 `s_waitcnt vmcnt(0)`；这是已定位的编译后现象，不预先假设删除会提速。[isa_drain.py](isa_drain.py) 将两行源 ISA 交给目标架构 `llvm-mc`，仅替换 parent SHA、symbol 和字节范围已固定的两个槽位，核对所有窗外字节不变，含 ABI/descriptor。允许第一槽同样 drain 或 nop，第二槽必须完整 VM drain（分支可直接进入第二槽）。[DrainPair.lean](DrainPair.lean) 在给定 VM queue 语义下，为两个入口分别核验原始与替换片段的 drain，与最终候选字节和公理审计绑定；未知或未获证不得派发。不是任意汇编 parser，也不称 whole-kernel verified。
+
+**冻结裁判 → 独立保留集。** [cake_isa_corpus.json](cake_isa_corpus.json) 固定 copy 开发、[160,512] 额外 launch 及实际 Primus grouped 保留集。`budget2/round/result.json` 在两个 site 都对照两次 HEIR 表示尝试（未变合法、去掉 IR wait 被数据流检查拒绝）与两次 ISA 尝试（源码 round-trip 逐字节相同、第一槽 nop 成功获证）。这是表示能力与准入对照，不是通用搜索效率结论。错 counter 的实际组装 ELF 在两个 site 都会通过旧助记符 presence，新的闭域与证书不准入；无有效第二槽、外部语法反例也无证书且从未派发。019 上同一 HEIR copy HIP 重新编译，`.text` 与原 parent 完全相同；development 和 holdout 的 baseline/ISA copy output、输入与 guard 对全部 BF16 bits 通过。真实 Primus grouped 的空专家、skew、YAKK A43 保留集，两臂均通过原生及独立 oracle，最大误差 `0.00390625`；装载的确是获证 ELF，trace 核对 `heir_gemm` 派发。时延差落在小样本噪声/近似 tie，未宣称提速。
+
+**实际 ISA 对应。** `proofs2/` 在最终 ISA copy ELF 上复跑原 40-byte load→store readiness 证书。`check_grouped_lds.py` 从 grouped parent 与已编辑 ELF 读取真实 store block / LDS drain–publish–read–MFMA–retire block，Lean 核对 exact words 和两条实际 branch 都汇入同一 join。发布、operand ready、退休的定理明示参与者与执行/内存前提，不把其当作完整 CFG、`EXEC`、浮点或 GPU 内存模型证明。删 barrier、错 counter、错分支 join 三个字节反例都不给证书、均未上设备。首个具体证书因一个手抄 store word 与实际不符而失败，原记录 `proofs/` 保留；修正后重新校验，不放宽匹配。
+
+**agent 消费实际证据。** 注册独立 [gfx950_isa_drain](../gfx950_isa_drain/task.md) 任务，只有 `drain.s` 可写，不改 Evox 编排。`native-pi/` 保存实际的一次 Pi primary、原生 in-process researcher/worker、两次正式 Evox eval 的 stdout/history/结果与 SHA；只有任务 judge 用单个临时 SSH relay 送候选到 019，角色不经 SSH。第 1 试从实际 judge 收到 `slot 1 must drain VM`，记录 `invalid`、无 device 结果；第 2 试的 worker 根据该拒绝只改第一槽，记录 `ok/eligible`、持有证书和 GPU traces。两项正式评分 1.0 打平，baseline 保持 best，没有以噪声或未验证外推晋升。原先一次 primary 把 eval 命令拼上 `cd &&` 被安全门阻止，没消耗 trial；重开冻结资格测试而非绕开门。`campaign/` 另存同一 judged task 的确定性回放，可将编译/证明问题与 agent 行为分开复现。
+
+合入前在同一 019 card6 重跑 `review/`：copy 与 grouped 的编辑位置均由冻结语料指定；两份换偏移的证书均被拒绝。两条设备路径和三个离线局部证书均重新通过；独立任务的基线与有效候选准入，负控被拒绝且无设备结果。此前四份编译器语料也按原预算回归通过（14/8/9/9 例/臂）。
+
+完成的是**可重复的编译器外循环**：真实派发证据 → HEIR/ISA 决策 → 编码 → 位/局部 Lean 准入 → 同裁判 GPU 评测 → 独立保留集 → agent 依据诊断重提。它不代表所有 ISA、完整 Primus 生产覆盖、全模型收益或生产默认切换；这些仍以各自资格核对。
+
 ## 正式结果
 
 历史产物根为 `/shared_nfs/zirui/code/.evox-evox/`。下表均引用 `gfx950-campaign-562aec7/` 下各 run 的 `trials/{0000,0003}/result.json`，时延为各自 graph-v1 调用中位数（μs）；完整试次见对应 `history.jsonl`。三轮均使用未合入当前 checkout 的 shared-node campaign clone，模块门关闭；它们不是独立盲测，不跨契约/环境比较分数。

@@ -25,6 +25,7 @@ def main():
     cli.add_argument("prior", type=Path, help="completed tile_view_judge evidence directory")
     cli.add_argument("output", type=Path)
     cli.add_argument("--pci", required=True)
+    cli.add_argument("--isa",type=Path,help="load a certified ISA edit of this exact HEIR ELF")
     args = cli.parse_args()
     out = args.output.resolve()
     out.mkdir()
@@ -46,6 +47,11 @@ def main():
     binary = binding.with_name("kernel.hsaco")
     if not record["complete"] or digest(binary) != case["code_object_sha256"] or digest(binding) != case["binding_sha256"]:
         raise RuntimeError("prior grouped ELF or binding lacks provenance")
+    certificate = None
+    if args.isa:
+        from isa_drain import approved_isa
+        site = json.loads(Path(__file__).with_name("cake_isa_corpus.json").read_text())["sites"]["grouped"]
+        binary,certificate = approved_isa(binary,args.isa,site)
     plan = json.loads(binding.read_text())["plan"]
     rows, n, k = plan["block"][0]//4, 7168, 2048
 
@@ -72,6 +78,7 @@ def main():
                                   "primus_turbo": version("primus-turbo"), "columns": plan["column_tiles"],
                                   "source_sha256": {str(p): digest(p) for p in sources},
                                   "code_object": str(binary), "code_object_sha256": digest(binary),
+                                  "isa_certificate_sha256":certificate,
                                   "binding_sha256": digest(binding), "checker_sha256": digest(Path(__file__))})
     set_args(argparse.Namespace(offload=False, offload_ops=[]))
     config = TransformerConfig(num_layers=1, hidden_size=k, num_attention_heads=1, tensor_model_parallel_size=1,

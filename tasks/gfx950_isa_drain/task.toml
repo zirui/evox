@@ -1,0 +1,9 @@
+schema_version = 1
+name = "gfx950_isa_drain"
+goal = "Coalesce a redundant gfx950 VM drain in a sealed ISA window without changing BF16 copy bits or regressing either held-out launch."
+repo = "../.."
+base = "HEAD"
+budget = 2
+timeout = 300
+writable = ["tasks/gfx950_isa_drain/drain.s"]
+judge = ["python3", "{task_dir}/judge.py"]
