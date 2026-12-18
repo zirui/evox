@@ -38,6 +38,25 @@ The Pi primary coordinates each trial. Only the worker edits the candidate; the 
 
 `memory.md` records each hypothesis and links to its result. `history.jsonl` links each evaluated candidate's Git commit to its parent: the best trial when the candidate was submitted.
 
+### Parallel exploration with independent campaigns
+
+When hypotheses and evaluation resources are independent, run separate campaigns rather than adding writers to one worktree. Use the same task file and pin its `base` to a commit for a controlled comparison. From a clean source checkout, a CPU example is:
+
+```bash
+out=$(mktemp -d)
+evox run "Explore hypothesis A" --task toy --run-dir "$out/a" & a=$!
+evox run "Explore hypothesis B" --task toy --run-dir "$out/b" & b=$!
+rc_a=0; wait "$a" || rc_a=$?
+rc_b=0; wait "$b" || rc_b=$?
+if [ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ]; then
+  evox compare "$out/a" "$out/b"
+else
+  printf 'Campaigns failed: A=%s B=%s; see %s\n' "$rc_a" "$rc_b" "$out" >&2
+fi
+```
+
+Each run measures its own baseline, consumes its own budget and keeps its own best. `compare` is read-only: it checks the base commit and recorded trusted task files, then points to each run's baseline and best judge results. It does not certify that external environments are comparable, rank or promote a global winner, or merge patches. Allocate non-competing evaluation resources outside Evox and verify comparability in task artifacts. If you combine improvements, evaluate the combination as a new candidate. To measure the benefit of parallelism, compare against a serial run at the same **total** evaluation budget.
+
 ## Task contract
 
 A task is only `task.toml`, `task.md`, and an executable judge:

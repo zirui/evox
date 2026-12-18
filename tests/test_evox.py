@@ -1,10 +1,12 @@
 import json
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from evox.cli import _create_run, _task_path, evaluate, run_campaign
+from evox.cli import _create_run, _task_path, evaluate, main, run_campaign
 from evox.judge import path_allowed, validate_result
 from evox.task import load_task
 
@@ -88,6 +90,58 @@ def test_zero_exit_without_candidate_trial_fails_campaign(tmp_path):
     with pytest.raises(RuntimeError, match="completed without a candidate trial"):
         run_campaign(task, run_dir, "optimize", dry_run=False)
     assert "Consumed budget: 0/3" in (run_dir / "summary.md").read_text()
+
+
+def test_compare_isolated_campaigns(tmp_path, monkeypatch, capsys):
+    task = make_task(tmp_path)
+    judge = task.path.with_name("judge.py")
+    judge.write_text(judge.read_text().replace("'eligible':status=='ok'", "'eligible':status=='ok' and v != 4"))
+    primary = tmp_path / "primary.py"
+    primary.write_text("""import os, shlex, subprocess, time
+from pathlib import Path
+
+run = Path.cwd().parent
+value = 2 if run.name == 'layout' else 4
+Path('value.py').write_text(f'VALUE = {value}\\n')
+(run / 'ready').touch()
+other = 'reduction' if run.name == 'layout' else 'layout'
+for _ in range(200):
+    if (run.parent / other / 'ready').exists():
+        break
+    time.sleep(0.05)
+else:
+    raise RuntimeError('campaigns did not overlap')
+subprocess.run(shlex.split(os.environ['EVOX_EVAL_PREFIX']) + ['--hypothesis', run.name], check=True)
+""")
+    with task.path.open("a") as handle:
+        handle.write(f'primary_command = {json.dumps([sys.executable, str(primary)])}\n')
+    task = load_task(task.path)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    runs = [tmp_path / name for name in ("layout", "reduction")]
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(run_campaign, task, path, path.name, False) for path in runs]
+        for job in jobs:
+            job.result()
+
+    args = ["compare", *map(str, runs)]
+    assert main(args) == 0
+    left, right = json.loads(capsys.readouterr().out)["runs"]
+    assert [row["baseline"]["score"] for row in (left, right)] == [1.0, 1.0]
+    assert (left["best"]["trial"], left["best"]["score"]) == (1, 2.0)
+    assert (right["best"]["trial"], right["best"]["score"]) == (0, 1.0)
+    assert json.loads(Path(left["best"]["result"]).read_text())["eligible"] is True
+    rejected = json.loads((runs[1] / "trials/0001/result.json").read_text())
+    assert rejected["score"] == 4.0 and not rejected["eligible"]
+    assert (task.repo / "value.py").read_text() == "VALUE = 1\n"
+    assert (runs[0] / "worktree/value.py").read_text() == "VALUE = 2\n"
+    assert (runs[1] / "worktree/value.py").read_text() == "VALUE = 1\n"
+
+    state_path = runs[1] / "state.json"
+    state = json.loads(state_path.read_text())
+    for change in ({"base_commit": "different"}, {"trusted_hashes": {}}):
+        state_path.write_text(json.dumps({**state, **change}))
+        assert main(args) == 1
+        assert "different base or trusted task files" in capsys.readouterr().err
 
 
 def test_task_validation(tmp_path):

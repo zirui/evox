@@ -20,6 +20,7 @@ from .judge import (
     read_json,
     run_judge,
     snapshot_candidate,
+    validate_result,
     write_json,
 )
 from .task import Task, command_text, expand_argv, load_task
@@ -314,7 +315,7 @@ def _task_path(value: str | None, problem: str) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] not in {"run", "eval", "status", "-h", "--help"}:
+    if argv and argv[0] not in {"run", "eval", "status", "compare", "-h", "--help"}:
         argv.insert(0, "run")
     parser = argparse.ArgumentParser(prog="evox")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -328,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     evaluate_parser.add_argument("--hypothesis", required=True)
     status = commands.add_parser("status", help="show campaign state")
     status.add_argument("run")
+    compare = commands.add_parser("compare", help="show judge evidence from independent runs of the same task and base")
+    compare.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args(argv)
 
     try:
@@ -337,6 +340,29 @@ def main(argv: list[str] | None = None) -> int:
             print(run_campaign(task, path, args.problem, args.dry_run))
         elif args.command == "eval":
             print(json.dumps(evaluate(Path(args.run), args.hypothesis), indent=2, sort_keys=True))
+        elif args.command == "compare":
+            paths = [path.resolve() for path in args.runs]
+            if len(set(paths)) < 2 or len(set(paths)) != len(paths):
+                raise ValueError("compare requires at least two distinct runs")
+            reports = []
+            expected = None
+            for path in paths:
+                state = read_json(path / "state.json")
+                if not state or not (path / "summary.md").is_file():
+                    raise ValueError(f"no completed Evox campaign: {path}")
+                provenance = (state["base_commit"], state["trusted_hashes"])
+                if expected is not None and provenance != expected:
+                    raise ValueError(f"run has a different base or trusted task files: {path}")
+                expected = provenance
+                report = {"run": str(path), "consumed": state["consumed"], "budget": state["budget"]}
+                for key, trial in (("baseline", 0), ("best", state["best_trial"])):
+                    result_path = path / "trials" / f"{trial:04d}" / "result.json"
+                    result = validate_result(json.loads(result_path.read_text()))
+                    if not result["eligible"] or (key == "best" and result["score"] != state["best_score"]):
+                        raise ValueError(f"inconsistent judge evidence: {result_path}")
+                    report[key] = {"trial": trial, "score": result["score"], "result": str(result_path)}
+                reports.append(report)
+            print(json.dumps({"base_commit": expected[0], "runs": reports}, indent=2))
         else:
             print(json.dumps(read_json(Path(args.run) / "state.json"), indent=2, sort_keys=True))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
