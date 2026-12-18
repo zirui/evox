@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="752" height="276" viewBox="0 0 752 276" role="img" aria-labelledby="title desc">
+  <title id="title">Evox Agent Swarm</title>
+  <desc id="desc">Two independent campaigns each have a Pi primary, one writer in a private worktree, a task judge, and their own trial history. The board reads completed trials from both histories. At trial boundaries, each primary can pull peer evidence without sharing worktrees or changing the other campaign.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#46647d"/></marker>
+    <style>
+      text { font-family: system-ui, sans-serif; text-anchor: middle; fill: #24374a; font-size: 13px }
+      .name { font-weight: 650; font-size: 15px }
+      .lane { fill: #eef4fa; stroke: #b5c9db }
+      .line { fill: none; stroke: #46647d; stroke-width: 1.7; stroke-linejoin: round; marker-end: url(#arrow) }
+      .pull { stroke-dasharray: 5 4 }
+    </style>
+  </defs>
+  <rect width="752" height="276" rx="12" fill="#f8fafc"/>
+  <rect class="lane" x="61" y="14" width="288" height="176" rx="10"/>
+  <rect class="lane" x="403" y="14" width="288" height="176" rx="10"/>
+  <text class="name" x="205" y="37">Campaign A</text><text class="name" x="547" y="37">Campaign B</text>
+  <g fill="#dceaf6">
+    <rect x="79" y="49" width="252" height="30" rx="6"/><rect x="421" y="49" width="252" height="30" rx="6"/>
+    <rect x="79" y="94" width="252" height="35" rx="6"/><rect x="421" y="94" width="252" height="35" rx="6"/>
+  </g>
+  <g fill="#d8ede3">
+    <rect x="79" y="144" width="252" height="30" rx="6"/><rect x="421" y="144" width="252" height="30" rx="6"/>
+    <rect x="151" y="214" width="450" height="46" rx="8"/>
+  </g>
+  <text x="205" y="69">Pi primary A</text><text x="547" y="69">Pi primary B</text>
+  <text x="205" y="116">One writer / private worktree + judge</text><text x="547" y="116">One writer / private worktree + judge</text>
+  <text x="205" y="164">A’s trial history and results</text><text x="547" y="164">B’s trial history and results</text>
+  <text class="name" x="376" y="234">Shared message board (read-only)</text>
+  <text x="376" y="250">Primaries pull completed peer trials before choosing a hypothesis</text>
+  <g class="line">
+    <path d="M205 79V93"/><path d="M205 129V143"/><path d="M265 174V213"/>
+    <path d="M547 79V93"/><path d="M547 129V143"/><path d="M487 174V213"/>
+  </g>
+  <path class="line pull" d="M151 237H36V64H78"/>
+  <path class="line pull" d="M601 237H716V64H674"/>
+</svg>

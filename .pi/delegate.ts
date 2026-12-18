@@ -37,6 +37,7 @@ export default function (pi: ExtensionAPI) {
   const root = resolve(process.env.EVOX_ROOT ?? ".");
   const worktree = resolve(process.env.EVOX_WORKTREE ?? ".");
   const evalPrefix = process.env.EVOX_EVAL_PREFIX ?? "";
+  const boardCommand = process.env.EVOX_BOARD_COMMAND;
   const runtime = ModelRuntime.create();
   let workerActive = false;
 
@@ -46,8 +47,8 @@ export default function (pi: ExtensionAPI) {
     const hasShellControl = /[\n;&|`$<>]/.test(command);
     const readOnly = isReadOnlyGit(command);
     const formal = !hasShellControl && evalPrefix && command.startsWith(evalPrefix + " --hypothesis ");
-    if (!readOnly && !formal) {
-      return { block: true, reason: "The primary may only inspect git or invoke the formal Evox judge." };
+    if (!readOnly && !formal && !(boardCommand && command === boardCommand)) {
+      return { block: true, reason: "The primary may only inspect git, read its configured Evox board, or invoke the formal judge." };
     }
   });
 

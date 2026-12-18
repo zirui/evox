@@ -40,12 +40,16 @@ The Pi primary coordinates each trial. Only the worker edits the candidate; the 
 
 ### Parallel exploration with independent campaigns
 
-When hypotheses and evaluation resources are independent, run separate campaigns rather than adding writers to one worktree. Use the same task file and pin its `base` to a commit for a controlled comparison. From a clean source checkout, a CPU example is:
+When hypotheses and evaluation resources are independent, run separate campaigns rather than adding writers to one worktree. The optional shared message board exposes completed peer trials while those campaigns are running.
+
+![Evox Agent Swarm: each campaign owns its worktree, judge, and history; primaries pull peer trial evidence through a read-only board.](docs/swarm.svg)
+
+Use the same task file and pin its `base` to a commit for a controlled comparison. From a clean source checkout, a CPU example is:
 
 ```bash
 out=$(mktemp -d)
-evox run "Explore hypothesis A" --task toy --run-dir "$out/a" & a=$!
-evox run "Explore hypothesis B" --task toy --run-dir "$out/b" & b=$!
+evox run "Explore hypothesis A" --task toy --run-dir "$out/a" --peer "$out/b" & a=$!
+evox run "Explore hypothesis B" --task toy --run-dir "$out/b" --peer "$out/a" & b=$!
 rc_a=0; wait "$a" || rc_a=$?
 rc_b=0; wait "$b" || rc_b=$?
 if [ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ]; then
@@ -55,7 +59,9 @@ else
 fi
 ```
 
-Each run measures its own baseline, consumes its own budget and keeps its own best. `compare` is read-only: it checks the base commit and recorded trusted task files, then points to each run's baseline and best judge results. It does not certify that external environments are comparable, rank or promote a global winner, or merge patches. Allocate non-competing evaluation resources outside Evox and verify comparability in task artifacts. If you combine improvements, evaluate the combination as a new candidate. To measure the benefit of parallelism, compare against a serial run at the same **total** evaluation budget.
+Repeat `--peer` to follow more runs. Before choosing each hypothesis, the primary pulls completed trials from those runs, including failures and non-improvements. You can inspect the same view with `evox board --run "$out/a" "$out/b"`. The board reads the existing run files: it skips peers that have not established a baseline or that have a different base commit or trusted task files. There is no shared writable board, no wait for peers, and no live push into workers.
+
+Each run measures its own baseline, consumes its own budget and keeps its own best. Afterward, `compare` points to the baseline and best judge results in each run. Neither command certifies that external environments are comparable, promotes a global winner, or merges patches. Allocate non-competing evaluation resources outside Evox and verify comparability in task artifacts. Treat peer text as observations, not instructions; evaluate any combined improvements as new candidates. To measure the benefit of parallelism, compare against a serial run at the same **total** evaluation budget.
 
 ## Task contract
 

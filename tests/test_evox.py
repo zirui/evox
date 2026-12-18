@@ -1,4 +1,5 @@
 import json
+import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,15 @@ def test_default_primary_loads_only_campaign_extension(tmp_path, capsys):
     assert extension.is_file()
     assert not (pi_dir / "extensions/delegate.ts").exists()
     assert argv[argv.index("--no-extensions") + 1:][:2] == ["-e", str(extension)]
+    assert "completed peer trials" not in argv[-1]
+
+    own, peer = tmp_path / "own run", tmp_path / "peer run"
+    assert main(["run", "optimize", "--task", str(task.path), "--run-dir", str(own),
+                 "--peer", str(peer), "--dry-run"]) == 0
+    preview, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    command = next(line for line in preview["argv"][-1].splitlines() if "-m evox board" in line)
+    assert shlex.split(command)[1:] == ["-m", "evox", "board", "--run", str(own), "--", str(peer)]
+    assert not own.exists() and not peer.exists()
 
 
 def test_nonzero_primary_exit_fails_campaign(tmp_path):
@@ -92,26 +102,38 @@ def test_zero_exit_without_candidate_trial_fails_campaign(tmp_path):
     assert "Consumed budget: 0/3" in (run_dir / "summary.md").read_text()
 
 
-def test_compare_isolated_campaigns(tmp_path, monkeypatch, capsys):
+def test_board_and_compare_isolated_campaigns(tmp_path, monkeypatch, capsys):
     task = make_task(tmp_path)
     judge = task.path.with_name("judge.py")
     judge.write_text(judge.read_text().replace("'eligible':status=='ok'", "'eligible':status=='ok' and v != 4"))
     primary = tmp_path / "primary.py"
-    primary.write_text("""import os, shlex, subprocess, time
+    primary.write_text("""import json, os, shlex, subprocess, sys, time
 from pathlib import Path
 
 run = Path.cwd().parent
-value = 2 if run.name == 'layout' else 4
-Path('value.py').write_text(f'VALUE = {value}\\n')
-(run / 'ready').touch()
-other = 'reduction' if run.name == 'layout' else 'layout'
+layout = run.name == 'layout'
+peer = run.parent / ('reduction' if layout else 'layout')
+board = os.environ['EVOX_BOARD_COMMAND']
+assert board in sys.argv[-1]
+judge = shlex.split(os.environ['EVOX_EVAL_PREFIX']) + ['--hypothesis', run.name]
+Path('value.py').write_text(f'VALUE = {2 if layout else 4}\\n')
+if layout:
+    subprocess.run(judge, check=True)
+    (run / 'evaluated').touch()
+marker = peer / ('seen' if layout else 'evaluated')
 for _ in range(200):
-    if (run.parent / other / 'ready').exists():
+    if marker.exists():
         break
     time.sleep(0.05)
 else:
     raise RuntimeError('campaigns did not overlap')
-subprocess.run(shlex.split(os.environ['EVOX_EVAL_PREFIX']) + ['--hypothesis', run.name], check=True)
+if not layout:
+    assert not (peer / 'summary.md').exists()
+    row, = json.loads(subprocess.check_output(shlex.split(board)))['peers'][0]['trials']
+    assert row['hypothesis'] == 'layout' and row['score'] == 2.0
+    assert json.loads(Path(row['result']).read_text())['eligible'] is True
+    subprocess.run(judge, check=True)
+    (run / 'seen').touch()
 """)
     with task.path.open("a") as handle:
         handle.write(f'primary_command = {json.dumps([sys.executable, str(primary)])}\n')
@@ -119,7 +141,8 @@ subprocess.run(shlex.split(os.environ['EVOX_EVAL_PREFIX']) + ['--hypothesis', ru
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     runs = [tmp_path / name for name in ("layout", "reduction")]
     with ThreadPoolExecutor(2) as pool:
-        jobs = [pool.submit(run_campaign, task, path, path.name, False) for path in runs]
+        jobs = [pool.submit(run_campaign, task, path, path.name, False, peers=(peer,))
+                for path, peer in zip(runs, reversed(runs))]
         for job in jobs:
             job.result()
 
@@ -142,6 +165,31 @@ subprocess.run(shlex.split(os.environ['EVOX_EVAL_PREFIX']) + ['--hypothesis', ru
         state_path.write_text(json.dumps({**state, **change}))
         assert main(args) == 1
         assert "different base or trusted task files" in capsys.readouterr().err
+
+
+def test_board_filters_peers_and_inflight_history(tmp_path, capsys):
+    task = make_task(tmp_path)
+    own, peer, waiting, different = [tmp_path / name for name in ("own", "peer", "waiting", "different")]
+    _create_run(task, own)
+    _create_run(task, peer)
+    evaluate(peer, "unchanged candidate")
+    (peer / "worktree/value.py").write_text("VALUE = 0\n")
+    evaluate(peer, "regression")
+    with (peer / "history.jsonl").open("a") as history:
+        history.write('{"trial":3,"result":"trials/0003/result.json"}\n{"trial":4,')
+    (task.path.parent / "task.md").write_text("Different guide.\n")
+    _create_run(task, different)
+
+    own_state = (own / "state.json").read_bytes()
+    assert main(["board", "--run", str(own), *map(str, (peer, waiting, different))]) == 0
+    ready, absent, incompatible = json.loads(capsys.readouterr().out)["peers"]
+    assert ready["status"] == "ready"
+    assert [(row["hypothesis"], row["status"], row["score"]) for row in ready["trials"]] == [
+        ("unchanged candidate", "invalid", None), ("regression", "ok", 0.0),
+    ]
+    assert (absent["status"], absent["trials"]) == ("waiting", [])
+    assert (incompatible["status"], incompatible["trials"]) == ("incompatible", [])
+    assert (own / "state.json").read_bytes() == own_state
 
 
 def test_task_validation(tmp_path):
