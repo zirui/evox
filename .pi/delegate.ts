@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -7,10 +8,11 @@ import {
   ModelRuntime,
   parseFrontmatter,
   SessionManager,
+  type AgentSession,
   type ExtensionAPI,
   type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, type AssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
 const ROLES = ["researcher", "profiler", "reviewer", "worker"] as const;
@@ -41,15 +43,22 @@ export default function (pi: ExtensionAPI) {
   const workers: string[] = JSON.parse(process.env.EVOX_WORKERS ?? "[]");
   const runtime = ModelRuntime.create();
   let workerActive = false;
+  const runDir = resolve(worktree, "..");
+  function usage(role: string, message: AssistantMessage) {
+    const { model, provider, usage } = message;
+    appendFileSync(resolve(runDir, "usage.jsonl"), JSON.stringify({ role, model, provider, usage }) + "\n");
+  }
+  pi.on("message_end", ({ message }) => {
+    if (message.role === "assistant") usage("primary", message);
+  });
 
   pi.on("tool_call", (event) => {
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: unknown }).command ?? "").trim();
     const hasShellControl = /[\n;&|`$<>]/.test(command);
     const readOnly = isReadOnlyGit(command);
-    const formal = !workerActive && !hasShellControl && evalPrefix && (workers.length
-      ? command === evalPrefix + " --next"
-      : command.startsWith(evalPrefix + " --hypothesis "));
+    const formal = !workers.length && !workerActive && !hasShellControl && evalPrefix &&
+      command.startsWith(evalPrefix + " --hypothesis ");
     if (!readOnly && !formal && !(boardCommand && command === boardCommand)) {
       return { block: true, reason: "The primary may only inspect git, read its configured Evox board, or invoke the formal judge." };
     }
@@ -58,7 +67,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "delegate",
     label: "Delegate",
-    description: "Delegate to an Evox role. In swarm mode one worker call runs all writers concurrently.",
+    description: "Delegate to an Evox role. One swarm worker call runs the full asynchronous campaign.",
     parameters: Type.Object({
       role: StringEnum(ROLES),
       task: Type.String({ description: "Complete assignment with relevant paths and evidence" }),
@@ -72,20 +81,70 @@ export default function (pi: ExtensionAPI) {
       const tools = parsed.frontmatter.tools.split(",").map((item) => item.trim());
       if (writing && workerActive) throw new Error("workers already active");
       if (writing) workerActive = true;
+      const sessions = new Map<number, AgentSession>();
+      const active = new Map<number, Promise<void>>();
+      const output: string[] = [];
+      let failure: unknown;
+      let stopped = false;
+      const stop = () => {
+        stopped = true;
+        for (const session of sessions.values()) void session.abort();
+      };
+      signal?.addEventListener("abort", stop, { once: true });
       try {
-        const paths = swarm ? workers : [worktree];
-        // Wait for every writer to stop before allowing another round, even on failure.
-        const results = await Promise.allSettled(paths.map(run));
-        const text = results.map((result) => {
-          if (result.status === "rejected") throw result.reason;
-          return result.value;
-        }).join("\n");
-        return { content: [{ type: "text", text }], details: { role: params.role } };
+        if (!swarm) {
+          output.push(await prompt(0, params.task));
+        } else {
+          workers.forEach((cwd, i) => launch(i + 1, `Worker ${i + 1} in ${cwd}. Forum command: ${boardCommand}\n${params.task}`));
+          while (!stopped) {
+            const busy = new Map(active);
+            const state = JSON.parse(await readFile(resolve(runDir, "state.json"), "utf8"));
+            if (stopped || state.consumed >= state.budget) break;
+            // A posted bid is not ready until its writer has returned from prompt().
+            const ready = workers.map((_, i) => i + 1).filter(id => !busy.has(id) && state.workers[id - 1].pending);
+            if (!ready.length) {
+              if (!busy.size) break;
+              await Promise.race(busy.values());
+              continue;
+            }
+            const args = ["-P", "-m", "evox", "eval", "--run", runDir, "--next", "--ready", ...ready.map(String)];
+            const result = await pi.exec(process.env.EVOX_PYTHON!, args, { signal });
+            if (result.code !== 0) throw new Error(result.stderr || "evaluation failed");
+            const trial = JSON.parse(result.stdout);
+            output.push(`Trial ${trial.trial}: ${trial.status}, best ${trial.best_trial}, see ${trial.result}`);
+            if (!trial.remaining || trial.status === "resource_wait" || stopped) break;
+            launch(trial.worker, `Your judge result: ${result.stdout}\nRead the forum and continue or abstain.`);
+          }
+        }
+        if (failure) throw failure;
+        return { content: [{ type: "text", text: output.join("\n") }], details: { role: params.role } };
       } finally {
+        signal?.removeEventListener("abort", stop);
+        stop();
+        await Promise.allSettled(active.values());
+        for (const session of sessions.values()) session.dispose();
         if (writing) workerActive = false;
       }
 
-      async function run(cwd: string, index: number) {
+      function launch(id: number, task: string) {
+        const turn = prompt(id, task).then(text => { output.push(`Worker ${id}: ${text}`); }, error => {
+          failure = error;
+          stop();
+        });
+        active.set(id, turn.finally(() => active.delete(id)));
+      }
+
+      async function prompt(id: number, task: string) {
+        const session = sessions.get(id) ?? await create(id ? workers[id - 1] : worktree);
+        sessions.set(id, session);
+        if (stopped || signal?.aborted) return "stopped";
+        await session.prompt(task);
+        const message = [...session.messages].reverse().find(item => item.role === "assistant");
+        if (message?.stopReason === "error") throw new Error(message.errorMessage);
+        return message?.content.filter(item => item.type === "text").map(item => item.text).join("\n") ?? "(no output)";
+      }
+
+      async function create(cwd: string) {
         const loader = new DefaultResourceLoader({
           cwd,
           agentDir: getAgentDir(),
@@ -105,21 +164,12 @@ export default function (pi: ExtensionAPI) {
           sessionManager: SessionManager.inMemory(cwd),
           tools,
         });
-        const abort = () => void session.abort();
-        signal?.addEventListener("abort", abort, { once: true });
-        try {
-          const context = swarm ? `Worker ${index + 1} in ${cwd}. Forum command: ${boardCommand}\n` : "";
-          await session.prompt(context + params.task);
-          const message = [...session.messages].reverse().find((item) => item.role === "assistant");
-          const text = message?.content
-            .filter((item) => item.type === "text")
-            .map((item) => item.text)
-            .join("\n") ?? "(no output)";
-          return swarm ? `${cwd}: ${text}` : text;
-        } finally {
-          session.dispose();
-          signal?.removeEventListener("abort", abort);
-        }
+        session.subscribe(event => {
+          if (event.type === "message_end" && event.message.role === "assistant") {
+            usage(swarm ? `worker-${workers.indexOf(cwd) + 1}` : role, event.message);
+          }
+        });
+        return session;
       }
     },
   });

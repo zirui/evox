@@ -205,7 +205,10 @@ from pathlib import Path
 a, b = map(Path, json.loads(os.environ["EVOX_WORKERS"]))
 board = shlex.split(os.environ["EVOX_BOARD_COMMAND"])
 judge = shlex.split(os.environ["EVOX_EVAL_PREFIX"]) + ["--next"]
-assert shlex.join(judge) in sys.argv[-1]
+assert 'persistent writers' in sys.argv[-1]
+with (a.parent / 'usage.jsonl').open('w') as f:
+    for role, price in [('primary', 0.25), ('worker-1', 0), ('worker-2', 0.01)]:
+        print(json.dumps(dict(role=role, usage=dict(totalTokens=100, cost=dict(total=price)))), file=f)
 
 def post(cwd, *args):
     return json.loads(subprocess.check_output(board + list(args), cwd=cwd))
@@ -236,10 +239,47 @@ assert [t["parent"] for t in post(b)["trials"]] == [None, 0, 0, 2]
     state = json.loads((run / "state.json").read_text())
     assert [w["credits"] for w in state["workers"]] == [5, 7]
     assert state["posts"][3]["reply"] == 1
+    summary = (run / "summary.md").read_text()
+    assert "Model calls: 3; tokens (including cache): 300" in summary
+    assert "$0.260000 (2/3 priced)" in summary
     assert (run / "worktree/value.py").read_text() == "VALUE = 6"
     assert (task.repo / "value.py").read_text() == "VALUE = 1\n"
     with pytest.raises(RuntimeError, match="budget exhausted"):
         evaluate(run, None)
+
+
+def test_swarm_active_writer_and_posts_during_judge(tmp_path, monkeypatch):
+    from threading import Event
+    import evox.cli as cli
+
+    run = tmp_path / "run"
+    _create_run(make_task(tmp_path), run, swarm=2)
+    board = ["board", "--run", str(run), "--post", "candidate"]
+    for worker in (1, 2):
+        monkeypatch.chdir(run / f"worker-{worker}")
+        Path("value.py").write_text(f"VALUE = {worker + 3}")
+        assert main(board + ["--bid", str(worker)]) == 0
+
+    started, posted = Event(), Event()
+    judge = cli.run_judge
+
+    def slow(*args):
+        started.set()
+        assert posted.wait(5)
+        return judge(*args)
+
+    monkeypatch.setattr(cli, "run_judge", slow)
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(evaluate, run, None, [1])
+        assert started.wait(5)
+        assert main(board + ["--bid", "3"]) == 0
+        monkeypatch.chdir(run / "worker-1")
+        assert main(board + ["--bid", "2"]) == 1
+        posted.set()
+        assert first.result()["worker"] == 1
+    second = evaluate(run, None, [2])
+    assert second["bid"] == 3 and second["parent"] == 0
+    assert (second["bidders"], second["price"]) == (1, 1)
 
 
 def test_swarm_wait_ties_and_invalid(tmp_path, monkeypatch):
@@ -258,17 +298,45 @@ def test_swarm_wait_ties_and_invalid(tmp_path, monkeypatch):
         evaluate(run, "bypass")
     wait = evaluate(run, None)
     assert wait["worker"] == 2 and wait["status"] == "resource_wait"
-    assert wait["remaining"] == 3
+    assert wait["remaining"] == 3 and wait["price"] == 0
     monkeypatch.chdir(run / "worker-2")
     assert Path("value.py").read_text() == "VALUE = 3"
     assert main(["board", "--run", str(run), "--sync"]) == 0
     invalid = evaluate(run, None)
     assert invalid["worker"] == 1 and invalid["status"] == "invalid"
     state = json.loads((run / "state.json").read_text())
-    assert [w["credits"] for w in state["workers"]] == [2, 4]
+    assert [w["credits"] for w in state["workers"]] == [3, 4]
+    assert main(["board", "--run", str(run), "--sync", "2"]) == 1
     assert state["best_trial"] == 0
     with pytest.raises(ValueError, match="no pending"):
         evaluate(run, None)
+
+
+def test_historical_parent_rewards_and_price(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    _create_run(make_task(tmp_path), run, swarm=2)
+    board = ["board", "--run", str(run)]
+    for worker, value, bid in [(1, 2, 3), (2, 0, 1)]:
+        monkeypatch.chdir(run / f"worker-{worker}")
+        Path("value.py").write_text(f"VALUE = {value}")
+        assert main(board + ["--post", "try", "--bid", str(bid)]) == 0
+    first = evaluate(run, None)
+    assert (first["bid"], first["price"], first["bidders"]) == (3, 2, 2)
+    assert evaluate(run, None)["best_trial"] == 1
+    monkeypatch.chdir(run / "worker-1")
+    assert main(board + ["--sync", "0"]) == 0
+    assert Path("value.py").read_text() == "VALUE = 1\n"
+    assert main(board + ["--sync", "2"]) == 0
+    assert Path("value.py").read_text() == "VALUE = 0"
+    Path("value.py").write_text("VALUE = 5")
+    assert main(board + ["--post", "build on regression", "--bid", "3"]) == 0
+    (run / "trials/0001/diff.patch").write_text("corrupt")
+    assert main(board + ["--sync", "1"]) == 1
+    assert main(board + ["--sync", "9"]) == 1
+    last = evaluate(run, None)
+    assert (last["parent"], last["best_trial"], last["price"]) == (2, 3, 1)
+    state = json.loads((run / "state.json").read_text())
+    assert [w["credits"] for w in state["workers"]] == [5, 6]
 
 
 def test_task_validation(tmp_path):

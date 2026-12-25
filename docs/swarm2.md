@@ -2,6 +2,18 @@
 
 参考 [Agent V · Subagents and Hillclimbing](https://inferact.ai/news/agent-v-connecting-people-and-agents-for-autonomous-inference)。借鉴共享论坛、稀缺评测资源竞价和沿父链奖励，不复制平台或集群调度器。
 
+## 第二阶段：异步协作（当前版本）
+
+1. **异步评测**：单个 judge 槽只从已结束写入的投标者中选择，不等待全员。评测和消息板分别加锁；judge 运行时允许其他人更新投标，禁止被评者撤标或换标。
+2. **持续会话**：每个 writer 在一次委派中复用一个原生 Pi 内存会话。中标后接收结果继续，弃权退出。预算耗尽、无人继续或 `resource_wait` 时结束；不引入守护进程或跨进程会话恢复。
+3. **历史继承**：`board --run DIR --sync N` 从任一已送审 trial 重新开始，包含未胜出的候选；先核对 patch 摘要。0 为基线，省略 N 为当前最佳。这个操作撤销当前投标并丢弃草稿。
+4. **用量统计**：`usage.jsonl` 按角色和模型记录每次响应的 Pi 用量，`summary.md` 汇总调用量、含缓存的 tokens 和已知估算成本。未报价不等于免费。
+5. **动态价格**：单人出价付 1；有竞争时支付第二高出价加 1，最高不超过自己的出价。同价先到，等待不扣费。沿用初始 3 分、每次计费补 1 分和实际父链奖励。
+
+验收：38 项 Python 测试通过。用模拟 Pi 人为阻塞慢 writer，验证快 writer 不等它便送审并在原会话继续，结束后两个会话均释放。本机真实 Pi + CPU toy 运行一轮：两名 writer、三次计费、候选分数 3 → 2 → 5，父节点 0、0、1，三次均为单人就绪，出价 2、1、3，均支付 1。共 38 次模型响应，217,797 tokens（含缓存），网关未提供费率，无法推算金额。证据：`/Users/zirui/code/.evox-swarm2-evox/evox-async.dFpYtej2/`。此轮仅验证机制，不代表性能提升；下面的 GPU 数据来自第一阶段。
+
+## 第一阶段：同步原型（历史设计）
+
 1. `run --swarm N`：一个 primary，一次 baseline，一个总预算；N 个有固定编号的 writer 各自使用独立 detached worktree。保留默认串行和跨 run 的 `--peer`。
 2. 复用 run 锁与原子 state。`board --run DIR` 读共享讨论和竞价；`--post` 发言，`--reply` 引用帖子，worker 可附 `--bid` 提交假设。讨论仅供参考，成绩以 history 指向的 judge 产物为准。
 3. 每轮并行自主探索，全部返回后 primary 执行 `eval --next`。单个评测槽按最高价、同价先到分配。每人初始 3 分，每次消耗预算后每人补 1，赢家支付出价。严格刷新纪录时，提交及其每个非基线祖先各获 1 分。按评测而非按时间计费，不绑定硬件。resource_wait 保留投标和候选，不计费。

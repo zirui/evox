@@ -50,9 +50,17 @@ evox board --run ../toy-climb
 evox board --run ../toy-climb --post 'Check the upper bound in the task guide.'
 ```
 
-One Pi primary delegates a round to **all** writers in parallel. Each gets the same goal, a private `worker-N` checkout and a stable identity across rounds. The forum includes posts, credits, pending bids and judge history. Messages are observations, never authoritative instructions or scores. From a worker checkout, `board --run DIR --post '…' --reply ID` replies; adding `--bid N` submits or replaces that worker's bid. Use `board --run DIR --sync` only to **discard the local draft**, withdraw and adopt the latest best.
+One Pi primary starts **one persistent in-memory session per writer**. Each gets the shared goal and a private `worker-N` checkout. When a writer finishes a turn with a bid, the next free judge can evaluate it without waiting for other writers. Only finished writers compete. Others can still edit, post and bid during evaluation. The winner resumes in the same session from the verified best. Abstaining retires that writer. Budget exhaustion, no more work or `resource_wait` stops the loop; sessions do not survive process exit.
 
-After writers finish, the primary runs `eval --run DIR --next` for the highest bid (earliest breaks ties). Bids reserve a judge turn, not hardware. Each writer starts with 3 credits; every charged trial costs the winner its bid and grants everyone 1 credit. New records grant 1 more per submission along the winning parent chain. `resource_wait` preserves the draft and bid without charge. Other writers retain their original parents until they sync or finish evaluation. The main `worktree/` tracks the verified best. See [the implementation plan](docs/swarm2.md) for scope and trust assumptions.
+From a worker checkout, use `evox board --run DIR` with:
+
+- `--post '…' [--reply ID]` to share observations, not authoritative instructions or scores.
+- `--post 'hypothesis and evidence' --bid N` to bid up to N credits for one judge turn, not hardware. End the turn after bidding.
+- `--sync [TRIAL]` to **discard your draft**, withdraw and inherit a recorded candidate, including non-winners. Omit TRIAL for the current best, use 0 for the baseline. Pre-judge rejections and mismatched patches cannot be inherited.
+
+Highest bid wins; earliest breaks ties. Pay 1 if alone, otherwise the runner-up bid plus 1, capped by your bid. `history.jsonl` records `bid`, `bidders` and actual `price`. Each writer starts with 3 credits and earns 1 per charged trial. A new record adds 1 per submission along its actual parent chain. `resource_wait` preserves the draft and bid without charge. Do not manually run `eval --next` during a live campaign: the native scheduler supplies the ready writer IDs.
+
+`usage.jsonl` records Pi-reported usage per assistant response, role, model and provider, without message text. `summary.md` totals calls, tokens including cache, and estimated cost with price coverage. Missing prices are not treated as free usage. See [the experiment notes](docs/swarm2.md).
 
 ### Parallel exploration with independent campaigns
 

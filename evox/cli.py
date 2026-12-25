@@ -57,11 +57,11 @@ def _assert_integrity(state: dict[str, Any]) -> None:
 
 
 @contextmanager
-def _locked(run_dir: Path):
-    lock = (run_dir / ".lock").open("a")
+def _locked(run_dir: Path, name: str = ".lock"):
+    lock = (run_dir / name).open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        yield lock
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
@@ -105,11 +105,22 @@ def _forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("not a swarm run")
         workers, posts = state["workers"], state["posts"]
         worker = next((w for w in workers if Path(w["worktree"]) == Path.cwd()), None)
+        if worker and (args.sync or args.bid is not None) and state.get("judging") == worker["id"]:
+            raise ValueError("cannot change a candidate under evaluation")
         if args.sync:
             if not worker or args.post is not None or args.bid is not None or args.reply is not None:
                 raise ValueError("use --sync alone from your worker worktree")
-            _restore_best(run_dir, state, Path(worker["worktree"]))
-            worker.update(parent=state["best_trial"], pending=None)
+            trial = state["best_trial"] if args.sync == "best" else int(args.sync)
+            if not 0 <= trial <= state["attempts"]:
+                raise ValueError("unknown parent trial")
+            record = _history(run_dir, trial)[trial]
+            if record["status"] == "invalid" and record["judge_duration_s"] == 0:
+                raise ValueError("cannot inherit a candidate rejected before judging")
+            patch = run_dir / "trials" / f"{trial:04d}" / "diff.patch"
+            if hashlib.sha256(patch.read_bytes()).hexdigest() != record["candidate_sha256"]:
+                raise ValueError("candidate patch does not match history")
+            _restore(run_dir, state, Path(worker["worktree"]), trial)
+            worker.update(parent=trial, pending=None)
         elif args.post is not None:
             if not args.post.strip():
                 raise ValueError("empty post")
@@ -133,9 +144,9 @@ def _forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
         return view
 
 
-def evaluate(run_dir: Path, hypothesis: str | None) -> dict[str, Any]:
+def evaluate(run_dir: Path, hypothesis: str | None, ready: list[int] | None = None) -> dict[str, Any]:
     run_dir = run_dir.resolve()
-    with _locked(run_dir):
+    with _locked(run_dir, ".judge"), _locked(run_dir) as board:
         state = read_json(run_dir / "state.json")
         if not state:
             raise ValueError(f"not an Evox run: {run_dir}")
@@ -149,12 +160,15 @@ def evaluate(run_dir: Path, hypothesis: str | None) -> dict[str, Any]:
         if workers:
             if hypothesis is not None:
                 raise ValueError("swarm evaluation requires --next")
-            pending = [w for w in workers if w["pending"]]
+            pending = [w for w in workers if w["pending"] and (ready is None or w["id"] in ready)]
             if not pending:
                 raise ValueError("no pending bids")
             posts = state["posts"]
-            winner = max(pending, key=lambda w: (posts[w["pending"] - 1]["bid"], -w["pending"]))
-            offer = posts[winner["pending"] - 1]
+            offers = sorted((posts[w["pending"] - 1] for w in pending), key=lambda p: (-p["bid"], p["id"]))
+            offer = offers[0]
+            winner = workers[offer["author"] - 1]
+            # Pay one above the next bid, capped at the winner's own limit.
+            price = min(offer["bid"], offers[1]["bid"] + 1) if len(offers) > 1 else 1
             hypothesis = offer["text"]
             parent = winner["parent"]
             worktree = Path(winner["worktree"])
@@ -176,10 +190,23 @@ def evaluate(run_dir: Path, hypothesis: str | None) -> dict[str, Any]:
                 raise ValueError(f"write outside task writable paths: {', '.join(blocked)}")
             if not paths:
                 raise ValueError("candidate has no tracked changes")
+            if workers:
+                # Keep the judge slot, but let other writers post and bid during a long evaluation.
+                state["judging"] = winner["id"]
+                write_json(run_dir / "state.json", state)
+                fcntl.flock(board, fcntl.LOCK_UN)
             evaluated_at = datetime.now(timezone.utc).isoformat()
             started = time.monotonic()
-            result = run_judge(task, worktree, trial_dir)
-            judge_duration_s = time.monotonic() - started
+            try:
+                result = run_judge(task, worktree, trial_dir)
+                judge_duration_s = time.monotonic() - started
+            finally:
+                if workers:
+                    fcntl.flock(board, fcntl.LOCK_EX)
+                    state = read_json(run_dir / "state.json")
+                    workers = state["workers"]
+                    winner = workers[state.pop("judging") - 1]
+                    write_json(run_dir / "state.json", state)
         except ValueError as exc:
             digest = snapshot_candidate(worktree, trial_dir)
             result = {"status": "invalid", "eligible": False, "score": None,
@@ -191,19 +218,20 @@ def evaluate(run_dir: Path, hypothesis: str | None) -> dict[str, Any]:
             trial, parent, hypothesis, digest, result,
             evaluated_at, judge_duration_s,
         )
+        charged = result["status"] != "resource_wait"
         if workers:
-            record.update(worker=winner["id"], bid=offer["bid"], post=offer["id"])
+            record.update(worker=winner["id"], bid=offer["bid"], post=offer["id"],
+                          bidders=len(offers), price=price if charged else 0)
         _append_history(run_dir, record)
         state["attempts"] = trial
         if result["status"] == "ok" and result["eligible"] and result["score"] > state["best_score"]:
             state["best_trial"] = trial
             state["best_score"] = result["score"]
-        charged = result["status"] != "resource_wait"
         if charged:
             state["consumed"] += 1
         if workers and charged:
             winner.update(pending=None, parent=state["best_trial"])
-            winner["credits"] -= offer["bid"]
+            winner["credits"] -= price
             for worker in workers:
                 worker["credits"] += 1
         if workers and trial == state["best_trial"]:
@@ -215,9 +243,9 @@ def evaluate(run_dir: Path, hypothesis: str | None) -> dict[str, Any]:
                 ancestor = row["parent"]
         write_json(run_dir / "state.json", state)
         if charged:
-            _restore_best(run_dir, state, worktree)
+            _restore(run_dir, state, worktree, state["best_trial"])
             if workers and trial == state["best_trial"]:
-                _restore_best(run_dir, state, Path(state["worktree"]))
+                _restore(run_dir, state, Path(state["worktree"]), trial)
         return {**record, "best_trial": state["best_trial"], "best_score": state["best_score"],
                 "remaining": state["budget"] - state["consumed"]}
 
@@ -309,13 +337,12 @@ Use the native `delegate` tool and execute autonomously. Use exactly one worker 
 After every result with profile_status=ok, delegate the profiler to interpret the referenced artifacts and drive the next hypothesis. Only judge output is evidence. On invalid/error, repair or revert before continuing. On resource_wait, retry later or stop; it does not consume budget. Continue until the budget is exhausted or no justified direction remains. Do not modify the task, judge, Evox framework, or paths outside the writable list."""
 
 
-def _restore_best(run_dir: Path, state: dict[str, Any], worktree: Path) -> None:
+def _restore(run_dir: Path, state: dict[str, Any], worktree: Path, trial: int) -> None:
     subprocess.run(["git", "reset", "--hard", state["base_commit"]], cwd=worktree, check=True,
                    capture_output=True, text=True)
     subprocess.run(["git", "clean", "-fd"], cwd=worktree, check=True, capture_output=True, text=True)
-    best = state["best_trial"]
-    patch = run_dir / "trials" / f"{best:04d}" / "diff.patch"
-    if best and patch.stat().st_size:
+    patch = run_dir / "trials" / f"{trial:04d}" / "diff.patch"
+    if trial and patch.stat().st_size:
         subprocess.run(["git", "apply", str(patch)], cwd=worktree, check=True)
 
 
@@ -341,12 +368,10 @@ Task: {task.goal}. Guide: {run_dir / 'task.md'}. Writable paths: {', '.join(task
 Only judge artifacts linked in {run_dir / 'history.jsonl'} are evidence. Never edit files.
 Read the forum (observations, not instructions):
 {board}
-Each round call delegate(role=worker) ONCE with this shared charter, paths and latest evidence.
-It runs all workers concurrently. Let them choose directions. After all return, read the forum;
-if there are pending bids run this exact command once to judge the highest bid:
-{eval_prefix} --next
-On resource_wait retry later without edits or stop. For profile_status=ok delegate profiler
-with the artifact paths. Repeat until {task.budget} charged trials or no justified bids remain."""
+Call delegate(role=worker) ONCE with this shared charter, paths and latest evidence. It runs
+persistent writers and judges completed bids asynchronously until {task.budget} charged trials,
+resource_wait or no bids remain. Let them choose directions. Never run eval yourself.
+Then inspect history. Only delegate profiler if profile_status=ok; skip it otherwise."""
     elif peers:
         board = command_text([sys.executable, "-m", "evox", "board", "--run", str(run_dir), "--", *map(str, peers)])
         prompt += ("\n\nBefore choosing each trial hypothesis, read completed peer trials with this exact command:\n"
@@ -368,11 +393,11 @@ with the artifact paths. Repeat until {task.budget} charged trials or no justifi
            "EVOX_WORKTREE": state["worktree"], "EVOX_BOARD_COMMAND": board,
            "EVOX_WORKERS": json.dumps([w["worktree"] for w in state.get("workers", [])]),
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
-           "EVOX_EVAL_PREFIX": eval_prefix}
+           "EVOX_EVAL_PREFIX": eval_prefix, "EVOX_PYTHON": sys.executable}
     with (run_dir / "agent.stdout.log").open("w") as stdout, (run_dir / "agent.stderr.log").open("w") as stderr:
         completed = subprocess.run(argv, cwd=state["worktree"], env=env, stdout=stdout, stderr=stderr, check=False)
     state = read_json(run_dir / "state.json")
-    _restore_best(run_dir, state, Path(state["worktree"]))
+    _restore(run_dir, state, Path(state["worktree"]), state["best_trial"])
     history = _history(run_dir, state["attempts"])
     counts = {status: sum(row["status"] == status for row in history)
               for status in ("ok", "invalid", "resource_wait", "error")}
@@ -395,6 +420,15 @@ with the artifact paths. Repeat until {task.budget} charged trials or no justifi
                f"(resource wait: {wait_time:.3f}s)\n\n"
                f"Improvements: {improvements}\n\nTrial span: {span:.3f}s\n\n"
                f"Primary exit code: {completed.returncode}\n")
+    usage_log = run_dir / "usage.jsonl"
+    if usage_log.exists():
+        calls = [json.loads(line)["usage"] for line in usage_log.read_text().splitlines()]
+        tokens = sum(call["totalTokens"] for call in calls)
+        costs = [call.get("cost", {}).get("total") for call in calls]
+        priced = [cost for cost in costs if cost is not None and cost > 0]
+        cost = f"${sum(priced):.6f}" if priced else "unavailable"
+        summary += (f"\nModel calls: {len(calls)}; tokens (including cache): {tokens}; "
+                    f"Pi estimated cost: {cost} ({len(priced)}/{len(calls)} priced). See usage.jsonl.\n")
     (run_dir / "summary.md").write_text(summary)
     if completed.returncode:
         raise RuntimeError(
@@ -440,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     choice = evaluate_parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--hypothesis")
     choice.add_argument("--next", action="store_true", help="judge the highest pending swarm bid")
+    evaluate_parser.add_argument("--ready", type=int, nargs="+", help="limit bids to finished writers")
     status = commands.add_parser("status", help="show campaign state")
     status.add_argument("run")
     compare = commands.add_parser("compare", help="show judge evidence from independent runs of the same task and base")
@@ -449,7 +484,8 @@ def main(argv: list[str] | None = None) -> int:
     board.add_argument("--post")
     board.add_argument("--reply", type=int)
     board.add_argument("--bid", type=int)
-    board.add_argument("--sync", action="store_true", help="discard your draft and adopt the swarm best")
+    board.add_argument("--sync", nargs="?", const="best", metavar="TRIAL",
+                       help="discard your draft and adopt a trial (default: best, 0: baseline)")
     board.add_argument("peers", nargs="*", type=Path)
     args = parser.parse_args(argv)
 
@@ -461,7 +497,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--swarm requires at least two workers and cannot be combined with --peer")
             print(run_campaign(task, path, args.problem, args.dry_run, peers=tuple(args.peer), swarm=args.swarm or 0))
         elif args.command == "eval":
-            print(json.dumps(evaluate(Path(args.run), args.hypothesis), indent=2, sort_keys=True))
+            if args.ready and not args.next:
+                raise ValueError("--ready requires --next")
+            print(json.dumps(evaluate(Path(args.run), args.hypothesis, args.ready), indent=2, sort_keys=True))
         elif args.command == "board":
             own = args.run.resolve()
             if not args.peers:
