@@ -14,4 +14,21 @@
 
 - `uv run --with pytest python -m pytest -q`：36 项通过。`tests/test_evox.py` 用脚本 primary 对接真实 CLI、Git worktree 和 CPU judge，包括候选目录带旧版 Evox 的情况。
 - 本机 `tasks/toy` 脚本演练：`history.jsonl` 的 trial 0–3 分别为基线 1、有效 6、越界无效、有效 10；最后一次的 parent 为 1。核验依据是各 `trials/NNNN/result.json`，不代表模型搜索能力或加速比。
-- Pi 侧用模拟 session 验证并行、互斥、清理和评测门禁；未接真实模型。真实模式运行方式见 [README](../README.md#shared-hillclimb---swarm-n)。
+- Pi 侧先用模拟 session 验证并行、互斥、清理和评测门禁，再做下述真实模型实验。运行方式见 [README](../README.md#shared-hillclimb---swarm-n)。
+
+## Crusoe 真实模型对照：LayerNorm + bias
+
+代码 `a1e5402`，同一份源码快照、Pi 模型 `gpt-6.2-sol`、固定 256×1024 FP32 输入、相同 RKV oracle。串行和 `--swarm 2` 同时运行，各自独占一张空闲 MI355X（6、7），每组 1 次基线 + 3 次正式评测。只为实验复制任务配置、缩小预算并用 Docker 执行原 judge，未改任务判分。6 卡 Flux 继续训练。
+
+| 模式 | 基线 / trial 1 / 2 / 3 延迟（µs） | 首次达到最佳 | 完成第三次评测 | judge 累计耗时 |
+| --- | --- | ---: | ---: | ---: |
+| 串行 | 11.719 / 6.422 / 12.007 / 12.323 | 59.2 s | 330.9 s | 13.42 s |
+| Swarm | 10.655 / 6.313 / 11.547 / 11.810 | 70.8 s | 205.0 s | 12.40 s |
+
+时间从基线 judge 开始到对应 judge 返回，不含最后汇报。两组候选全部合格，组内重复补丁均为 0/3。Swarm 有 10 帖，中标 Worker 为 1、2、1，出价为 2、1、1，父节点为 0、0、1。第二轮保留了落选草稿；没有正式评测的跨 Worker 继承，预算结束尚有 1 个待评草稿。
+
+两组 trial 1 的候选文件 SHA-256 完全相同（`3ba38203…`），均为任务指南给出的原生融合实现。GPU 6 按三个标签的全部六种排列交错复测，18 次均通过。基线中位数 9.922 µs，相同最佳代码的两组中位数分别为 6.017 和 6.143 µs，合并 12 次中位数 6.050 µs，较基线降低 39.0%。这是代码的收益，不是 Swarm 相对串行的收益。
+
+这一轮 Swarm 完成相同预算少用 38.1% 时间，但首次达到最佳晚 11.6 s。单轮、已提示有效方案、角色流程和模型调用量不同；不能据此推断 Swarm 普遍更快或更省 GPU。judge 耗时含容器启动，未测纯 GPU 活跃时间。下一步宜选没有现成解答的任务，重复运行、交换卡位，并记录模型成本。
+
+证据目录：本机 `/Users/zirui/code/.evox-swarm2-evox/swarm2-ab.say7TjeJ/`，CRS `/shared_nfs/zirui/code/swarm2-ab.say7TjeJ/`。见两组 `history.jsonl`、`trials/*/result.json`、`summary.md`、`swarm/state.json` 及 `recheck/report.json`。
