@@ -58,6 +58,9 @@ def path_allowed(path: str, patterns: tuple[str, ...]) -> bool:
 def validate_result(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise TypeError("judge result must be a JSON object")
+    scope = raw.get("memory_scope")
+    if scope is not None and (not isinstance(scope, str) or not scope.strip()):
+        raise ValueError("memory_scope must be a non-empty string or null")
     status = raw.get("status")
     if status not in STATUSES:
         raise ValueError(f"unknown judge status: {status!r}")

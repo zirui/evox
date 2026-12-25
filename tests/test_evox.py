@@ -215,7 +215,10 @@ def post(cwd, *args):
 
 with ThreadPoolExecutor(2) as pool:
     list(pool.map(lambda cwd: post(cwd, "--post", cwd.name), [a, b]))
-assert {p["author"] for p in post(a)["posts"]} == {1, 2}
+snapshot = post(a)
+assert {p["author"] for p in snapshot["posts"]} == {1, 2}
+peer, = snapshot['peers']
+assert peer['claims'][0]['support'] == [0] and not peer['trials']
 (a / "value.py").write_text("VALUE = 4")
 (b / "value.py").write_text("VALUE = 5")
 post(b, "--post", "independent", "--bid", "1")
@@ -235,7 +238,10 @@ assert [t["parent"] for t in post(b)["trials"]] == [None, 0, 0, 2]
     with task.path.open("a") as handle:
         handle.write(f'primary_command = {json.dumps([sys.executable, str(primary)])}\n')
     run = tmp_path / "swarm run"
-    run_campaign(load_task(task.path), run, "increase", False, swarm=2)
+    peer = tmp_path / "previous run"
+    _create_run(load_task(task.path), peer, swarm=2)
+    assert main(["board", "--run", str(peer), "--post", "measured", "--evidence", "0"]) == 0
+    run_campaign(load_task(task.path), run, "increase", False, swarm=2, peers=(peer,))
     state = json.loads((run / "state.json").read_text())
     assert [w["credits"] for w in state["workers"]] == [5, 7]
     assert state["posts"][3]["reply"] == 1
@@ -246,6 +252,92 @@ assert [t["parent"] for t in post(b)["trials"]] == [None, 0, 0, 2]
     assert (task.repo / "value.py").read_text() == "VALUE = 1\n"
     with pytest.raises(RuntimeError, match="budget exhausted"):
         evaluate(run, None)
+
+
+def test_evidence_corrections_and_archive(tmp_path, monkeypatch, capsys):
+    run = tmp_path / "memory"
+    _create_run(make_task(tmp_path), run, swarm=2)
+
+    def board(*args, error=False):
+        assert main(["board", "--run", str(run), *args]) == int(error)
+        output = capsys.readouterr()
+        return output.err if error else json.loads(output.out)
+
+    monkeypatch.chdir(run / "worker-1")
+    board("--post", "faster", "--evidence", "0", "0")
+    board("--post", "faster", "--evidence", "0")
+    board("--post", "confirm", "--supports", "1", "--evidence", "0")
+    claim, = board()["claims"]
+    assert claim["status"] == "supported" and claim["support"] == [0] and claim["ids"] == [1, 2]
+    monkeypatch.chdir(run / "worker-2")
+    assert "author" in board("--retract", "1", error=True)
+    board("--post", "counter", "--refutes", "1", error=True)
+    board("--post", "counter", "--refutes", "1", "--evidence", "9", error=True)
+    Path("value.py").write_text("VALUE = 0")
+    board("--post", "slow", "--bid", "1")
+    evaluate(run, None)
+    board("--post", "counter", "--refutes", "1", "--evidence", "1")
+    delta = board("--since", "4", "--after-trial", "0")
+    assert [p["id"] for p in delta["posts"]] == [5]
+    assert [t["trial"] for t in delta["trials"]] == [1]
+    assert delta["claims"] == board("--disputed")["claims"]
+    assert delta["claims"][0]["status"] == "disputed" and delta["claims"][0]["counter"] == [1]
+    unchanged = board("--since", str(delta["cursor"]), "--after-trial", str(delta["attempts"]))
+    assert not any(unchanged[k] for k in ("posts", "trials", "claims"))
+    board("--retract", "5")
+    assert board("--since", "5")["claims"][0]["status"] == "supported"
+    assert not board("--disputed")["claims"]
+    board("--retract", "5", error=True)
+    board("--post", "pending", "--bid", "1")
+    for i in range(20):
+        board("--post", f"note {i}")
+    hot = board()
+    assert len(hot["posts"]) == 17 and hot["posts"][0]["id"] == 7
+    assert len(board("--all")["posts"]) == 27
+    board("--retract", "7")
+    assert board()["workers"][1]["pending"] is None
+    monkeypatch.chdir(run / "worker-1")
+    board("--retract", "1")
+    board("--retract", "2")
+    assert board("--since", "28")["claims"][0]["status"] == "retracted"
+    assert board("--all")["posts"][0]["text"] == "faster"
+    board("--since", "31", error=True)
+    board("--post", "untested")
+    board("--post", "measured", "--supports", "31", "--evidence", "1")
+    board("--retract", "32")
+    assert board("--since", "32")["claims"][0]["status"] == "hypothesis"
+
+
+def test_scope_and_peer_knowledge(tmp_path, monkeypatch, capsys):
+    task = make_task(tmp_path)
+    judge = task.path.with_name("judge.py")
+    judge.write_text(judge.read_text().replace("'metrics':", "'memory_scope':str(v),'metrics':"))
+    own, peer = tmp_path / "own", tmp_path / "peer"
+    _create_run(task, own, swarm=2)
+    _create_run(task, peer, swarm=2)
+    board = ["board", "--run", str(peer)]
+    assert main(board + ["--post", "finding", "--evidence", "0"]) == 0
+    capsys.readouterr()
+    read = ["board", "--run", str(own), str(peer)]
+    assert main(read) == 0
+    report, = json.loads(capsys.readouterr().out)["peers"]
+    assert report["claims"][0]["support"] == [0]
+    assert main(read + ["--retract", "1"]) == 1
+    monkeypatch.chdir(peer / "worker-1")
+    Path("value.py").write_text("VALUE = 2")
+    assert main(board + ["--post", "new scope", "--bid", "1"]) == 0
+    evaluate(peer, None)
+    assert main(board + ["--post", "stale", "--evidence", "0"]) == 1
+    capsys.readouterr()
+    assert main(board) == 0
+    hot = json.loads(capsys.readouterr().out)
+    assert not hot["claims"] and not hot["posts"] and hot["scope"] == "2"
+    assert main(board + ["--all"]) == 0
+    assert json.loads(capsys.readouterr().out)["claims"][0]["stale"]
+    assert main(read) == 0
+    assert json.loads(capsys.readouterr().out)["peers"][0]["status"] == "incompatible"
+    (peer / "trials/0001/result.json").write_text("{}")
+    assert main(board + ["--post", "tampered", "--evidence", "1"]) == 1
 
 
 def test_swarm_active_writer_and_posts_during_judge(tmp_path, monkeypatch):
@@ -299,6 +391,7 @@ def test_swarm_wait_ties_and_invalid(tmp_path, monkeypatch):
     wait = evaluate(run, None)
     assert wait["worker"] == 2 and wait["status"] == "resource_wait"
     assert wait["remaining"] == 3 and wait["price"] == 0
+    assert main(board + ["--refutes", "1", "--evidence", "1"]) == 1
     monkeypatch.chdir(run / "worker-2")
     assert Path("value.py").read_text() == "VALUE = 3"
     assert main(["board", "--run", str(run), "--sync"]) == 0

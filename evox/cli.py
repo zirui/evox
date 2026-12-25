@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
@@ -24,6 +24,7 @@ from .judge import (
     validate_result,
     write_json,
 )
+from .memory import claims, recall
 from .task import Task, command_text, expand_argv, load_task
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +86,7 @@ def _trial_record(
         "eligible": result["eligible"],
         "score": result["score"],
         "profile_status": result["profile"]["status"],
+        "scope": result.get("memory_scope"),
         "evaluated_at": evaluated_at,
         "judge_duration_s": round(judge_duration_s, 6),
         "result": f"trials/{trial:04d}/result.json",
@@ -97,18 +99,20 @@ def _history(run_dir: Path, attempts: int) -> list[dict[str, Any]]:
         return [json.loads(line) for line in islice(history, attempts + 1)]
 
 
-def _forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
-    writing = args.sync or args.post is not None
-    with _locked(run_dir) if writing else nullcontext():
+def _update_forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
+    with _locked(run_dir):
         state = read_json(run_dir / "state.json")
         if not state or not state.get("workers"):
             raise ValueError("not a swarm run")
         workers, posts = state["workers"], state["posts"]
         worker = next((w for w in workers if Path(w["worktree"]) == Path.cwd()), None)
-        if worker and (args.sync or args.bid is not None) and state.get("judging") == worker["id"]:
+        author = worker["id"] if worker else "operator"
+        scope = state.get("memory_scope")
+        changing = args.sync is not None or args.bid is not None or args.retract is not None
+        if worker and changing and state.get("judging") == worker["id"]:
             raise ValueError("cannot change a candidate under evaluation")
-        if args.sync:
-            if not worker or args.post is not None or args.bid is not None or args.reply is not None:
+        if args.sync is not None:
+            if not worker:
                 raise ValueError("use --sync alone from your worker worktree")
             trial = state["best_trial"] if args.sync == "best" else int(args.sync)
             if not 0 <= trial <= state["attempts"]:
@@ -121,11 +125,42 @@ def _forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError("candidate patch does not match history")
             _restore(run_dir, state, Path(worker["worktree"]), trial)
             worker.update(parent=trial, pending=None)
-        elif args.post is not None:
-            if not args.post.strip():
+        else:
+            link = {k: getattr(args, k) for k in ("supports", "refutes", "retract") if getattr(args, k) is not None}
+            target = next(iter(link.values()), None)
+            if target is not None:
+                if not 1 <= target <= len(posts) or "retract" in posts[target - 1]:
+                    raise ValueError("unknown claim or correction")
+                original = posts[target - 1]
+                if any(p.get("retract") == target for p in posts):
+                    raise ValueError("already retracted")
+                if args.retract is not None:
+                    if original["author"] != author:
+                        raise ValueError("only the author can retract a post")
+                elif not args.evidence or "supports" in original or "refutes" in original:
+                    raise ValueError("cite --evidence and target the original claim")
+                elif original.get("scope") != scope:
+                    raise ValueError("claim belongs to a different scope")
+            if args.post is not None and not args.post.strip():
                 raise ValueError("empty post")
             if args.reply is not None and not 1 <= args.reply <= len(posts):
                 raise ValueError("unknown reply target")
+            evidence = sorted(set(args.evidence or []))
+            if evidence:
+                _assert_integrity(state)
+                if evidence[0] < 0 or evidence[-1] > state["attempts"]:
+                    raise ValueError("unknown evidence trial")
+                history = _history(run_dir, evidence[-1])
+            for n in evidence:
+                row = history[n]
+                result = validate_result(read_json(run_dir / row["result"], {}))
+                if any(row[k] != result[k] for k in ("status", "eligible", "score")):
+                    raise ValueError("evidence does not match trial history")
+                if row.get("scope") != scope or result.get("memory_scope") != scope:
+                    raise ValueError("evidence belongs to a different scope")
+                failure = row["status"] in ("ok", "invalid") and row["judge_duration_s"] > 0
+                if not row["eligible"] and not (args.refutes and failure):
+                    raise ValueError("only judged counter-evidence may be ineligible")
             number = len(posts) + 1
             if args.bid is not None:
                 if not worker or not 1 <= args.bid <= worker["credits"]:
@@ -133,15 +168,13 @@ def _forum(run_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
                 if state["consumed"] >= state["budget"]:
                     raise RuntimeError("trial budget exhausted")
                 worker["pending"] = number
-            posts.append({"id": number, "author": worker["id"] if worker else "operator",
-                          "text": args.post, "reply": args.reply, "bid": args.bid})
-        elif args.bid is not None or args.reply is not None:
-            raise ValueError("--bid and --reply require --post")
-        if writing:
-            write_json(run_dir / "state.json", state)
-        view = {key: state[key] for key in ("best_trial", "best_score", "workers", "posts")}
-        view["trials"] = _history(run_dir, state["attempts"])
-        return view
+            post = {"id": number, "author": author, "text": args.post, "reply": args.reply,
+                    "bid": args.bid, "scope": scope, "evidence": evidence, "at_trial": state["attempts"], **link}
+            posts.append(post)
+            if args.retract is not None and worker and worker["pending"] == target:
+                worker["pending"] = None
+        write_json(run_dir / "state.json", state)
+        return {"worker": worker} if args.sync else {"post": post}
 
 
 def evaluate(run_dir: Path, hypothesis: str | None, ready: list[int] | None = None) -> dict[str, Any]:
@@ -224,6 +257,8 @@ def evaluate(run_dir: Path, hypothesis: str | None, ready: list[int] | None = No
                           bidders=len(offers), price=price if charged else 0)
         _append_history(run_dir, record)
         state["attempts"] = trial
+        if result["status"] == "ok" or (result["status"] == "invalid" and "memory_scope" in result):
+            state["memory_scope"] = result.get("memory_scope")
         if result["status"] == "ok" and result["eligible"] and result["score"] > state["best_score"]:
             state["best_trial"] = trial
             state["best_score"] = result["score"]
@@ -309,6 +344,7 @@ def _create_run(task: Task, run_dir: Path, swarm: int = 0) -> dict[str, Any]:
             state["workers"].append({"id": index, "worktree": str(path), "parent": 0,
                                      "credits": 3, "pending": None})
     state["best_score"] = result["score"]
+    state["memory_scope"] = result.get("memory_scope")
     _append_history(
         run_dir,
         _trial_record(
@@ -356,6 +392,9 @@ def run_campaign(task: Task, run_dir: Path, problem: str, dry_run: bool, *,
         state = {"worktree": str(run_dir / "worktree")}
     else:
         state = _create_run(task, run_dir, swarm)
+        if swarm and peers:
+            state["peers"] = list(map(str, peers))
+            write_json(run_dir / "state.json", state)
     prompt = _prompt(task, run_dir, state, problem)
     board = ""
     # A candidate checkout may contain an older copy of Evox.
@@ -481,11 +520,21 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("runs", nargs="+", type=Path)
     board = commands.add_parser("board", help="read or post to a swarm forum, or read peer trials")
     board.add_argument("--run", required=True, type=Path)
-    board.add_argument("--post")
+    mode = board.add_mutually_exclusive_group()
+    mode.add_argument("--post")
+    mode.add_argument("--retract", type=int, metavar="ID", help="withdraw your own post or correction")
+    mode.add_argument("--sync", nargs="?", const="best", metavar="TRIAL",
+                      help="discard your draft and adopt a trial (default: best, 0: baseline)")
+    mode.add_argument("--since", type=int, metavar="POST", help="changes after a post cursor")
+    mode.add_argument("--all", action="store_true", help="include archived posts and trials")
+    mode.add_argument("--disputed", action="store_true", help="show contested claims")
+    board.add_argument("--after-trial", type=int, help="trial cursor for --since")
     board.add_argument("--reply", type=int)
     board.add_argument("--bid", type=int)
-    board.add_argument("--sync", nargs="?", const="best", metavar="TRIAL",
-                       help="discard your draft and adopt a trial (default: best, 0: baseline)")
+    board.add_argument("--evidence", type=int, nargs="+", metavar="TRIAL")
+    relation = board.add_mutually_exclusive_group()
+    relation.add_argument("--supports", type=int, metavar="ID")
+    relation.add_argument("--refutes", type=int, metavar="ID")
     board.add_argument("peers", nargs="*", type=Path)
     args = parser.parse_args(argv)
 
@@ -493,8 +542,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             task = load_task(_task_path(args.task, args.problem))
             path = Path(args.run_dir).resolve() if args.run_dir else _default_run_dir(task)
-            if args.swarm is not None and (args.swarm < 2 or args.peer):
-                raise ValueError("--swarm requires at least two workers and cannot be combined with --peer")
+            if args.swarm is not None and args.swarm < 2:
+                raise ValueError("--swarm requires at least two workers")
             print(run_campaign(task, path, args.problem, args.dry_run, peers=tuple(args.peer), swarm=args.swarm or 0))
         elif args.command == "eval":
             if args.ready and not args.next:
@@ -502,16 +551,28 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(evaluate(Path(args.run), args.hypothesis, args.ready), indent=2, sort_keys=True))
         elif args.command == "board":
             own = args.run.resolve()
-            if not args.peers:
-                print(json.dumps(_forum(own, args), indent=2))
+            if args.after_trial is not None and args.since is None:
+                raise ValueError("--after-trial requires --since")
+            modifiers = (args.bid, args.reply, args.supports, args.refutes, args.evidence)
+            if args.post is None and any(x is not None for x in modifiers):
+                raise ValueError("bid, reply and evidence options require --post")
+            writing = args.sync is not None or args.post is not None or args.retract is not None
+            if args.peers and (writing or args.since is not None):
+                raise ValueError("peer boards are read-only and have separate cursors")
+            if writing:
+                print(json.dumps(_update_forum(own, args), indent=2))
                 return 0
-            if args.sync or any(x is not None for x in (args.post, args.reply, args.bid)):
-                raise ValueError("peer boards are read-only")
             state = read_json(own / "state.json")
             if not state or state["best_score"] is None:
                 raise ValueError(f"no evaluated Evox baseline: {own}")
             reports = []
-            for peer in dict.fromkeys(path.resolve() for path in args.peers):
+            view = {}
+            if not args.peers:
+                if not state.get("workers"):
+                    raise ValueError("not a swarm run")
+                view = recall(state, _history(own, state["attempts"]), args)
+            sources = args.peers or state.get("peers", [])
+            for peer in dict.fromkeys(Path(path).resolve() for path in sources):
                 if peer == own:
                     raise ValueError("a campaign cannot be its own peer")
                 other = read_json(peer / "state.json")
@@ -519,15 +580,21 @@ def main(argv: list[str] | None = None) -> int:
                 reports.append(report)
                 if not other or other["best_score"] is None:
                     continue
-                if any(other[key] != state[key] for key in ("base_commit", "trusted_hashes")):
+                if any(other.get(k) != state.get(k) for k in ("base_commit", "trusted_hashes", "memory_scope")):
                     report["status"] = "incompatible"
                     continue
                 report["status"] = "ready"
-                if other["attempts"]:
+                memory = claims(other.get("posts", []), state.get("memory_scope"))
+                statuses = {"disputed"} if args.disputed else {"supported", "disputed", "retracted"}
+                findings = [c for c in memory if not c["stale"] and c["status"] in statuses]
+                report["claims"] = findings if args.all or args.disputed else findings[-8:]
+                if args.peers and other["attempts"] and not args.disputed:
                     for trial in _history(peer, other["attempts"])[1:]:
+                        if trial.get("scope") != state.get("memory_scope"):
+                            continue
                         trial["result"] = str(peer / trial["result"])
                         report["trials"].append(trial)
-            print(json.dumps({"peers": reports}, indent=2))
+            print(json.dumps({**view, "peers": reports}, indent=2))
         elif args.command == "compare":
             paths = [path.resolve() for path in args.runs]
             if len(set(paths)) < 2 or len(set(paths)) != len(paths):
@@ -553,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"base_commit": expected[0], "runs": reports}, indent=2))
         else:
             print(json.dumps(read_json(Path(args.run) / "state.json"), indent=2, sort_keys=True))
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (OSError, TypeError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"evox: {exc}", file=sys.stderr)
         return 1
     return 0
