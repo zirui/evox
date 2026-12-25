@@ -192,6 +192,85 @@ def test_board_filters_peers_and_inflight_history(tmp_path, capsys):
     assert (own / "state.json").read_bytes() == own_state
 
 
+def test_swarm_campaign(tmp_path):
+    task = make_task(tmp_path)
+    (task.repo / "evox.py").write_text("raise RuntimeError('stale candidate CLI')")
+    git(task.repo, "add", "evox.py")
+    git(task.repo, "commit", "-qm", "old CLI")
+    primary = tmp_path / "primary.py"
+    primary.write_text('''import json, os, shlex, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+a, b = map(Path, json.loads(os.environ["EVOX_WORKERS"]))
+board = shlex.split(os.environ["EVOX_BOARD_COMMAND"])
+judge = shlex.split(os.environ["EVOX_EVAL_PREFIX"]) + ["--next"]
+assert shlex.join(judge) in sys.argv[-1]
+
+def post(cwd, *args):
+    return json.loads(subprocess.check_output(board + list(args), cwd=cwd))
+
+with ThreadPoolExecutor(2) as pool:
+    list(pool.map(lambda cwd: post(cwd, "--post", cwd.name), [a, b]))
+assert {p["author"] for p in post(a)["posts"]} == {1, 2}
+(a / "value.py").write_text("VALUE = 4")
+(b / "value.py").write_text("VALUE = 5")
+post(b, "--post", "independent", "--bid", "1")
+post(a, "--post", "higher bid", "--reply", "1", "--bid", "2")
+assert json.loads(subprocess.check_output(judge))["worker"] == 1
+assert (b / "value.py").read_text() == "VALUE = 5"
+second = json.loads(subprocess.check_output(judge))
+assert second["parent"] == 0 and second["best_score"] == 5
+post(a, "--sync")
+assert (a / "value.py").read_text() == "VALUE = 5"
+(a / "value.py").write_text("VALUE = 6")
+post(a, "--post", "build on b", "--bid", "1")
+third = json.loads(subprocess.check_output(judge))
+assert third["parent"] == 2 and third["remaining"] == 0
+assert [t["parent"] for t in post(b)["trials"]] == [None, 0, 0, 2]
+''')
+    with task.path.open("a") as handle:
+        handle.write(f'primary_command = {json.dumps([sys.executable, str(primary)])}\n')
+    run = tmp_path / "swarm run"
+    run_campaign(load_task(task.path), run, "increase", False, swarm=2)
+    state = json.loads((run / "state.json").read_text())
+    assert [w["credits"] for w in state["workers"]] == [5, 7]
+    assert state["posts"][3]["reply"] == 1
+    assert (run / "worktree/value.py").read_text() == "VALUE = 6"
+    assert (task.repo / "value.py").read_text() == "VALUE = 1\n"
+    with pytest.raises(RuntimeError, match="budget exhausted"):
+        evaluate(run, None)
+
+
+def test_swarm_wait_ties_and_invalid(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    _create_run(make_task(tmp_path), run, swarm=2)
+    board = ["board", "--run", str(run), "--post", "candidate"]
+    assert main(board + ["--bid", "1"]) == 1
+    monkeypatch.chdir(run / "worker-2")
+    assert main(board + ["--bid", "4"]) == 1
+    assert main(board + ["--reply", "1"]) == 1
+    Path("value.py").write_text("VALUE = 3")
+    assert main(board + ["--bid", "2"]) == 0
+    monkeypatch.chdir(run / "worker-1")
+    assert main(board + ["--bid", "2"]) == 0
+    with pytest.raises(ValueError, match="requires --next"):
+        evaluate(run, "bypass")
+    wait = evaluate(run, None)
+    assert wait["worker"] == 2 and wait["status"] == "resource_wait"
+    assert wait["remaining"] == 3
+    monkeypatch.chdir(run / "worker-2")
+    assert Path("value.py").read_text() == "VALUE = 3"
+    assert main(["board", "--run", str(run), "--sync"]) == 0
+    invalid = evaluate(run, None)
+    assert invalid["worker"] == 1 and invalid["status"] == "invalid"
+    state = json.loads((run / "state.json").read_text())
+    assert [w["credits"] for w in state["workers"]] == [2, 4]
+    assert state["best_trial"] == 0
+    with pytest.raises(ValueError, match="no pending"):
+        evaluate(run, None)
+
+
 def test_task_validation(tmp_path):
     path = tmp_path / "bad.toml"
     path.write_text('schema_version = 2\nname = "x"\n')

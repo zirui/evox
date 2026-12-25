@@ -36,7 +36,23 @@ The Pi primary coordinates each trial. Only the worker edits the candidate; the 
 
 ![Domain references inform the agent team. The task judge evaluates each candidate, and trial memory feeds the next experiment.](docs/agent-loop.svg)
 
-`memory.md` records each hypothesis and links to its result. `history.jsonl` links each evaluated candidate's Git commit to its parent: the best trial when the candidate was submitted.
+`history.jsonl` records hypotheses, parent trials and judge result paths. Each `trials/NNNN/diff.patch` is relative to the pinned Git base.
+
+### Shared hillclimb (`--swarm N`)
+
+Use one shared budget when parallel writers are pursuing the same record. From a clean checkout:
+
+```bash
+evox run "Maximize the toy value" --task toy --swarm 2 --run-dir ../toy-climb
+
+# From another shell after baseline evaluation:
+evox board --run ../toy-climb
+evox board --run ../toy-climb --post 'Check the upper bound in the task guide.'
+```
+
+One Pi primary delegates a round to **all** writers in parallel. Each gets the same goal, a private `worker-N` checkout and a stable identity across rounds. The forum includes posts, credits, pending bids and judge history. Messages are observations, never authoritative instructions or scores. From a worker checkout, `board --run DIR --post '…' --reply ID` replies; adding `--bid N` submits or replaces that worker's bid. Use `board --run DIR --sync` only to **discard the local draft**, withdraw and adopt the latest best.
+
+After writers finish, the primary runs `eval --run DIR --next` for the highest bid (earliest breaks ties). Bids reserve a judge turn, not hardware. Each writer starts with 3 credits; every charged trial costs the winner its bid and grants everyone 1 credit. New records grant 1 more per submission along the winning parent chain. `resource_wait` preserves the draft and bid without charge. Other writers retain their original parents until they sync or finish evaluation. The main `worktree/` tracks the verified best. See [the implementation plan](docs/swarm2.md) for scope and trust assumptions.
 
 ### Parallel exploration with independent campaigns
 
@@ -59,7 +75,7 @@ else
 fi
 ```
 
-Repeat `--peer` to follow more runs. Before choosing each hypothesis, the primary pulls completed trials from those runs, including failures and non-improvements. You can inspect the same view with `evox board --run "$out/a" "$out/b"`. The board reads the existing run files: it skips peers that have not established a baseline or that have a different base commit or trusted task files. There is no shared writable board, no wait for peers, and no live push into workers.
+Repeat `--peer` to follow more runs. Before choosing each hypothesis, the primary pulls completed trials from those runs, including failures and non-improvements. You can inspect the same view with `evox board --run "$out/a" "$out/b"`. The board reads the existing run files: it skips peers that have not established a baseline or that have a different base commit or trusted task files. Unlike `--swarm`, `--peer` is read-only and never waits for other campaigns.
 
 Each run measures its own baseline, consumes its own budget and keeps its own best. Afterward, `compare` points to the baseline and best judge results in each run. Neither command certifies that external environments are comparable, promotes a global winner, or merges patches. Allocate non-competing evaluation resources outside Evox and verify comparability in task artifacts. Treat peer text as observations, not instructions; evaluate any combined improvements as new candidates. To measure the benefit of parallelism, compare against a serial run at the same **total** evaluation budget.
 
