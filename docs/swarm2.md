@@ -2,7 +2,17 @@
 
 参考 [Agent V · Subagents and Hillclimbing](https://inferact.ai/news/agent-v-connecting-people-and-agents-for-autonomous-inference)。借鉴共享论坛、稀缺评测资源竞价和沿父链奖励，不复制平台或集群调度器。
 
-## 第二阶段：异步协作（当前版本）
+## 第三阶段：共享记忆（当前版本）
+
+原始实验保存在 `history.jsonl` 和 `trials/`；消息、引用和撤回追加到 `state.json` 的 `posts`。`evox/memory.py` 读取时计算知识状态，不引入第二份可变知识库。操作示例见 [README](../README.md#shared-memory-and-corrections)。
+
+- **P0 证据与冲突**：`--evidence` 关联本 run 已发布的 judge 结果。`--supports` 和 `--refutes` 指向原帖。支持、反证分别按 trial ID 去重。没有证据为 `hypothesis`，有支持为 `supported`，有反证优先显示 `disputed`；原帖全部撤回为 `retracted`。撤回反证会重新计算原结论，不覆盖历史。`--since` 与 `--after-trial` 分别跟踪帖子和评测进度。
+- **P1 作用域与淘汰**：judge 可返回 `memory_scope`，例如任务自行生成的环境指纹。不同作用域的结论标 `stale`，不在热知识中推荐。默认窗口为最近 16 帖、8 次 trial 和 16 条非假设结论，另保留待评投标和最佳 trial；`--all` 可查完整记录。淘汰只影响上下文，不物理删除。Worker 下一轮收到增量和纠正，不中断当前写入，也不会抹除旧对话。
+- **P2 跨 run 和整合**：`--swarm N --peer DIR` 只读引用匹配 base、可信文件哈希和作用域的 run。默认每个来源最多 8 条近期结论，来源变化时更新。各 run 的 ID 相互独立；同一 run 和作用域内仅按去除首尾空白后的精确文本合并，不用模型猜测语义等价或因果关系。
+
+本机真实 Pi 双 Worker + CPU toy 验收：向本地 #1 的错误假设追加反证 M17，同时撤回 peer 的 #1。Worker 2 的 #7 和 Worker 1 的 #8 均提到纠正与 peer 撤回。三个帖子引用同一基线提出反证（其中一个后续撤回），`--disputed` 的 `counter` 仅有 `[0]`。三次正式评分为 3、5、4。记录在 `/Users/zirui/code/.evox-swarm2-evox/evox-memory.5BghKlsV/` 的 `delta.json`、`run/state.json`、`peer/state.json` 和 `run/trials/`。未测 GPU 性能或推断成本收益。
+
+## 第二阶段：异步协作
 
 1. **异步评测**：单个 judge 槽只从已结束写入的投标者中选择，不等待全员。评测和消息板分别加锁；judge 运行时允许其他人更新投标，禁止被评者撤标或换标。
 2. **持续会话**：每个 writer 在一次委派中复用一个原生 Pi 内存会话。中标后接收结果继续，弃权退出。预算耗尽、无人继续或 `resource_wait` 时结束；不引入守护进程或跨进程会话恢复。

@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="504" viewBox="0 0 960 504" role="img" aria-labelledby="title desc">
+  <title id="title">Evox asynchronous agent swarm</title>
+  <desc id="desc">One Pi primary starts persistent workers with a shared goal and trial budget. Each edits a private worktree. In this example worker 1 is still exploring while workers 2 and N bid on the shared message board. Worker 2 wins the next judge slot. The judge checks correctness and scores the candidate. Workers can build on recorded trials, and a new record rewards its parent chain.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 16px; fill: #40566e }
+      .heading { font-size: 21px; font-weight: 700; fill: #172f49 }
+      .label { font-size: 13px; font-weight: 700; letter-spacing: 1.4px; fill: #526982 }
+      .bold { font-weight: 600; fill: #172f49 }
+      .blue { fill: #245bb0 } .green { fill: #08735e } .white { fill: #fff }
+      .wire { fill: none; stroke: #647c95; stroke-width: 2; stroke-linejoin: round }
+      .flow { fill: none; stroke: #09826b; stroke-width: 2.5; stroke-linejoin: round }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#647c95"/></marker>
+    <marker id="return" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#09826b"/></marker>
+    <g id="worker">
+      <rect width="260" height="66" rx="10" fill="#fff" stroke="#bdcfe8"/>
+      <g transform="translate(16 18)" stroke="#245bb0" stroke-width="2" fill="#edf4ff">
+        <path d="M5 5V25M5 19Q22 19 22 6" fill="none"/>
+        <circle cx="5" cy="5" r="4"/><circle cx="5" cy="25" r="4"/><circle cx="22" cy="5" r="4"/>
+      </g>
+      <text x="56" y="49">Private worktree</text>
+    </g>
+  </defs>
+  <rect width="960" height="504" rx="18" fill="#f5f8fc"/>
+  <!-- One shared charter, independent writers. -->
+  <rect x="28" y="24" width="904" height="70" rx="12" fill="#172f49"/>
+  <g stroke="#93c5fd" fill="#172f49" stroke-width="2.5">
+    <path d="M68 48V59H52V70M68 59H84V70M68 59V70"/>
+    <circle cx="68" cy="47" r="6" fill="#93c5fd"/><circle cx="52" cy="71" r="4"/><circle cx="68" cy="71" r="4"/><circle cx="84" cy="71" r="4"/>
+  </g>
+  <text x="108" y="66" class="heading white">Pi primary</text>
+  <path d="M249 42V76" stroke="#54718b"/>
+  <text x="277" y="65" class="white">One goal · One trial budget</text>
+  <text x="906" y="65" text-anchor="end" class="white">N persistent worker sessions</text>
+  <path class="wire" d="M158 94V122" marker-end="url(#arrow)"/>
+  <text x="28" y="142" class="label">PARALLEL EXPLORATION</text>
+  <use href="#worker" x="28" y="156"/><use href="#worker" x="28" y="234"/><use href="#worker" x="28" y="312"/>
+  <text class="bold" x="84" y="182">Worker 1</text>
+  <text class="bold" x="84" y="260">Worker 2</text>
+  <text class="bold" x="84" y="338">Worker N</text>
+  <text x="272" y="182" text-anchor="end" class="blue">Exploring</text>
+  <text x="272" y="260" text-anchor="end" class="green">Bid 3</text>
+  <text x="272" y="338" text-anchor="end" class="blue">Bid 1</text>
+  <g class="wire" marker-start="url(#arrow)" marker-end="url(#arrow)">
+    <path d="M291 189H341"/><path d="M291 267H341"/><path d="M291 345H341"/>
+  </g>
+  <!-- A ready bid can win while another worker is still exploring. -->
+  <text x="344" y="142" class="label">SHARED MESSAGE BOARD</text>
+  <rect x="344" y="156" width="274" height="222" rx="12" fill="#e7efff" stroke="#bdd1f5"/>
+  <text x="364" y="191" class="heading">Agent forum</text>
+  <text x="364" y="219">Share plans and findings</text>
+  <text x="364" y="242">Reply and link evidence</text>
+  <path d="M364 262H598" stroke="#b4caeb"/>
+  <text x="364" y="293" class="heading">Ready bids</text>
+  <text x="364" y="320">Highest bid goes first</text>
+  <rect x="364" y="334" width="234" height="30" rx="7" fill="#fff"/>
+  <text x="481" y="355" text-anchor="middle" class="bold green">Worker 2 pays 2 credits</text>
+  <path d="M619 297H640Q648 297 648 289V222Q648 214 656 214H675" class="flow" marker-end="url(#return)"/>
+  <text x="678" y="142" class="label">ONE JUDGE SLOT</text>
+  <rect x="678" y="156" width="254" height="222" rx="12" fill="#e1f5ed" stroke="#a4d9c7"/>
+  <text x="698" y="191" class="heading">Task judge</text>
+  <text x="698" y="219">Check correctness</text>
+  <text x="698" y="242">Measure performance</text>
+  <path d="M698 262H912" stroke="#a4d9c7"/>
+  <text x="698" y="293" class="heading">Trial history</text>
+  <text x="698" y="320">Parent, patch and score</text>
+  <text x="698" y="350">Logs and profiles</text>
+  <!-- Evidence and lineage feed the next hypothesis. -->
+  <path d="M805 378V408" class="flow" marker-end="url(#return)"/>
+  <path d="M345 446H170Q156 446 156 432V381" class="flow" marker-end="url(#return)"/>
+  <text x="244" y="435" text-anchor="middle" class="bold green">Next trial</text>
+  <rect x="344" y="410" width="588" height="72" rx="12" fill="#fff" stroke="#a4d9c7"/>
+  <g stroke-width="2.5" fill="#fff">
+    <path d="M372 454H444M395 454L420 432H444" class="wire"/>
+    <path d="M372 454H395L420 432H444" class="flow"/>
+    <circle cx="444" cy="454" r="5" stroke="#647c95"/>
+    <g stroke="#09826b"><circle cx="372" cy="454" r="5"/><circle cx="395" cy="454" r="5"/><circle cx="420" cy="432" r="5"/><circle cx="444" cy="432" r="6" fill="#09826b"/></g>
+  </g>
+  <text x="470" y="440" class="bold">Resume from the best or branch from a prior trial</text>
+  <text x="470" y="464">A new record rewards its entire parent chain.</text>
+</svg>
